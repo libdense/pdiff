@@ -293,6 +293,73 @@ theorem path_squash_equivalence (state : UInt64 -> UInt64) (c d1 d2 : UInt64) :
   · simp [hx, uint64_xor_assoc]
   · simp [hx]
 
+/-- 1-byte Highwayman state byte packing `[2b N3a trit | 3b heat | 3b flux]` (BitVec 8). -/
+def hwm1StatePack (trit heat flux : BitVec 8) : BitVec 8 :=
+  (trit &&& 3#8) ||| ((heat &&& 7#8) <<< 2) ||| ((flux &&& 7#8) <<< 5)
+
+def hwm1StateTrit (s : BitVec 8) : BitVec 8 := s &&& 3#8
+def hwm1StateHeat (s : BitVec 8) : BitVec 8 := (s >>> 2) &&& 7#8
+def hwm1StateFlux (s : BitVec 8) : BitVec 8 := (s >>> 5) &&& 7#8
+
+/-- Theorem 13: Unpacking bits [1:0] of a 1-byte Highwayman state entry recovers exact N3a trit. -/
+theorem hwm1_state_pack_unpack_trit (trit heat flux : BitVec 8) :
+    hwm1StateTrit (hwm1StatePack trit heat flux) = trit &&& 3#8 := by
+  unfold hwm1StateTrit hwm1StatePack
+  ext i hi
+  have h1 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+  rcases h1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+
+/-- Theorem 14: Unpacking bits [4:2] of a 1-byte Highwayman state entry recovers exact 3-bit heat. -/
+theorem hwm1_state_pack_unpack_heat (trit heat flux : BitVec 8) :
+    hwm1StateHeat (hwm1StatePack trit heat flux) = heat &&& 7#8 := by
+  unfold hwm1StateHeat hwm1StatePack
+  ext i hi
+  have h1 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+  rcases h1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+
+/-- Theorem 15: Unpacking bits [7:5] of a 1-byte Highwayman state entry recovers exact 3-bit flux. -/
+theorem hwm1_state_pack_unpack_flux (trit heat flux : BitVec 8) :
+    hwm1StateFlux (hwm1StatePack trit heat flux) = flux &&& 7#8 := by
+  unfold hwm1StateFlux hwm1StatePack
+  ext i hi
+  have h1 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+  rcases h1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+
+/-- Theorem 16: SWAR 8-sector vacuum skip soundness — zero masked word implies every lane is N3a == VACUUM. -/
+theorem hwm1_swar_vacuum_skip_sound (w : BitVec 64)
+    (hvac : (w &&& 0x0303030303030303#64) = 0#64) (lane : Fin 8) :
+    ((w >>> (lane.val * 8)) &&& 3#64) = 0#64 := by
+  rcases lane with ⟨k, hk⟩
+  ext i hi
+  have hzero : ∀ j (hj : j < 64), (w &&& 0x0303030303030303#64)[j] = false := by
+    intro j hj
+    rw [hvac]
+    simp
+  by_cases hilt : i < 2
+  · have hpos : k * 8 + i < 64 := by omega
+    have hmask : (0x0303030303030303#64 : BitVec 64)[k * 8 + i]'hpos = true := by
+      have hk8 : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 := by omega
+      have hi2 : i = 0 ∨ i = 1 := by omega
+      rcases hk8 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        rcases hi2 with rfl | rfl <;> (rw [BitVec.getElem_eq_testBit_toNat]; rfl)
+    have hz := hzero (k * 8 + i) hpos
+    simp only [BitVec.getElem_and] at hz
+    rw [hmask, Bool.and_true] at hz
+    simp only [BitVec.getElem_and, BitVec.getElem_ushiftRight, BitVec.getLsbD_eq_getElem hpos]
+    rw [hz]
+    simp
+  · have h3f : (3#64 : BitVec 64)[i]'hi = false := by
+      have hge2 : 2 ≤ i := by omega
+      have h4 : 4 ≤ 2 ^ i := by
+        have hpow : 2 ^ 2 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge2
+        simpa using hpow
+      have hdiv : 3 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+      rw [BitVec.getElem_eq_testBit_toNat]
+      have h3 : (3#64 : BitVec 64).toNat = 3 := rfl
+      rw [h3, Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+      rfl
+    simp [BitVec.getElem_and, h3f]
+
 end Pdiff
 
 #print axioms Pdiff.n5_xor_rewind_involution
@@ -307,3 +374,7 @@ end Pdiff
 #print axioms Pdiff.hutter_mdl_2x_positive_gain
 #print axioms Pdiff.log_volume_conservation
 #print axioms Pdiff.path_squash_equivalence
+#print axioms Pdiff.hwm1_state_pack_unpack_trit
+#print axioms Pdiff.hwm1_state_pack_unpack_heat
+#print axioms Pdiff.hwm1_state_pack_unpack_flux
+#print axioms Pdiff.hwm1_swar_vacuum_skip_sound

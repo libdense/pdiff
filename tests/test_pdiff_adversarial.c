@@ -6,14 +6,15 @@
  * Built and executed under GCC -O3 + UBSan/ASan (`-fsanitize=address,undefined -fno-sanitize-recover=all`).
  * Verifies:
  *   1. 128/128 Pass-H 16-byte carrier 1-bit tamper refusal
- *   2. 512/512 HWM1 64-byte frame 1-bit tamper refusal (every single bit) + +1 anti-replay
- *   3. N5 WAL overflow fail-closed safety (64 writes -> 65th refused, 0 B state change)
- *   4. Sheaf-IPR H^1 != 0 write-write conflict fail-closed rollback (memcmp == 0)
- *   5. Sheaf-IPR H^1 == 0 disjoint merge commutativity & L1 20 B XOR homomorphism
- *   6. Hutter 2x MDL cutoff (64/64 dummy/boundary rejections + valid acceptance)
- *   7. Hub/Leaf saturation & Rule S7 slot confinement (0 monotonic leaks)
- *   8. N3a quarantine lock enforcement & ctz64 vacuum skip
- *   9. 727 GB GLM-5.4 & 1 TB virtual manifold exact N5 rewind (memcmp == 0)
+ *   2. 512/512 HWM1 64-byte frame 1-bit tamper refusal (every bit) + +1 anti-replay
+ *   3. 256/256 PdiffBusFrame32 32-byte 1-byte-opcode 1-bit tamper refusal + bidirectional dispatch
+ *   4. Active PdiffHub128.mac32 & PdiffLeaf32.mac32 tamper refusal + automatic quarantine
+ *   5. Uncheated full 12,288 B cavity + 1,024 B 1-byte HWM1 state table memcmp == 0 N5 rewind
+ *   6. Sheaf-IPR H^1 != 0 write-write conflict fail-closed rollback (memcmp == 0)
+ *   7. Sheaf-IPR H^1 == 0 disjoint merge commutativity & L1 20 B XOR homomorphism
+ *   8. Hutter 2x MDL cutoff (64/64 dummy/boundary rejections + live ledger counters)
+ *   9. Hub/Leaf saturation & Rule S7 slot confinement + N3a quarantine lock + SWAR vacuum skip
+ *  10. 727 GB GLM-5.4 & 1 TB virtual manifold parity & roofline routing
  */
 
 #include <stdint.h>
@@ -23,6 +24,9 @@
 #include "../src/pdiff_core.c"
 
 static int g_failures = 0;
+/* Static cold test snapshots (<= 16,384 B each, keeps stack <= 4 KiB!) */
+static PdiffCavity12K    g_adv_snap_cav;
+static PdiffHwm1StateTbl g_adv_snap_tbl;
 
 static void check_cond(const char *name, int cond) {
     if (!cond) {
@@ -41,7 +45,7 @@ int main(void) {
     check_cond("selftest_1tb_pass", r1tb->passed == 1u);
     check_cond("resident_under_16kib", r1tb->resident_bytes <= 16384u);
 
-    /* 2. 128/128 Pass-H 16-byte carrier 1-bit tamper refusal across multiple seeds */
+    /* 2. 128/128 Pass-H 16-byte carrier 1-bit tamper refusal */
     uint32_t ph_caught = 0u;
     PdiffParticle16 p = pdiff_pass_h_pack(0x0123456789ABCDEFULL, 0x76543210u, 31u);
     check_cond("pass_h_valid_accept", pdiff_pass_h_verify(p));
@@ -83,7 +87,70 @@ int main(void) {
     check_cond("hwm1_replay_reject", !pdiff_hwm1_verify(&frame, PDIFF_KIND_REQ, &ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1));
     check_cond("hwm1_wrong_kind_reject", !pdiff_hwm1_verify(&frame, PDIFF_KIND_RESP, &ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1));
 
-    /* 4. L1 20-byte seal exact GF(2) XOR homomorphism across 128 random delta pairs */
+    /* 3b. Exhaustive 256/256 PdiffBusFrame32 1-bit tamper refusal + bidirectional dispatch */
+    PdiffBusFrame32 bf;
+    memset(&bf, 0, sizeof(bf));
+    bf.opcode    = (uint8_t)PDIFF_OP_FORK;
+    bf.hwm_state = pdiff_state_pack(PDIFF_N3A_N2_DELTA, 5u, 6u);
+    bf.flags     = 0u;
+    bf.arg0      = PDIFF_ROOT_PARENT;
+    bf.arg1      = 0ULL;
+    pdiff_bus32_seal(&bf, PDIFF_BUS_KIND_REQ, 1u, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+
+    uint32_t bus_caught = 0u;
+    for (uint32_t bit = 0u; bit < 256u; ++bit) {
+        uint8_t raw[32];
+        memcpy(raw, &bf, 32u);
+        raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
+        PdiffBusFrame32 bad;
+        memcpy(&bad, raw, 32u);
+        uint64_t bep = 0ULL;
+        if (!pdiff_bus32_verify(&bad, PDIFF_BUS_KIND_REQ, &bep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+            bus_caught++;
+        }
+    }
+    check_cond("bus32_256_of_256_1bit_tamper", bus_caught == 256u);
+
+    pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
+    PdiffBusFrame32 bf_bad = bf;
+    bf_bad.opcode ^= 1u;
+    PdiffBusFrame32 bf_out;
+    check_cond("dispatch_bus32_tamper_rejected",
+               pdiff_dispatch_bus32(&bf_bad, &bf_out) == PDIFF_ERR_HWM1_REJECT && g_pdiff_meta.total_forks == 0u);
+    int32_t disp_bid = pdiff_dispatch_bus32(&bf, &bf_out);
+    uint64_t out_ep = 0ULL;
+    check_cond("dispatch_bus32_bidirectional_ok",
+               disp_bid == 0 &&
+               pdiff_bus32_verify(&bf_out, PDIFF_BUS_KIND_RESP, &out_ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1));
+
+    /* 4. Uncheated full 12,288 B cavity + 1,024 B 1-byte HWM1 state table memcmp == 0 N5 rewind */
+    pdiff_init(727000000000ULL, PDIFF_DEFAULT_SEED);
+    int32_t r_h0 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+    int32_t r_lf = pdiff_fork((uint32_t)r_h0, 1u);
+    memcpy(&g_adv_snap_cav, &g_pdiff_cav, sizeof(g_adv_snap_cav));
+    memcpy(&g_adv_snap_tbl, &g_pdiff_hwm_tbl, sizeof(g_adv_snap_tbl));
+    (void)pdiff_write((uint32_t)r_h0, 999999ULL, 0xCAFEBABE11223344ULL);
+    (void)pdiff_write((uint32_t)r_lf, 888888ULL, 0xDEADBEEF55667788ULL);
+    check_cond("hwm1_state_heat_flux_live",
+               pdiff_state_trit(pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, (uint32_t)r_h0)) == PDIFF_N3A_N2_DELTA &&
+               pdiff_state_heat(pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, (uint32_t)r_h0)) >= 1u);
+    int32_t rew_exact = pdiff_rewind(0u);
+    check_cond("uncheated_n5_rewind_full_12k_and_1k_memcmp_zero",
+               rew_exact == 2 &&
+               memcmp(&g_adv_snap_cav, &g_pdiff_cav, sizeof(g_adv_snap_cav)) == 0 &&
+               memcmp(&g_adv_snap_tbl, &g_pdiff_hwm_tbl, sizeof(g_adv_snap_tbl)) == 0);
+
+    /* 4b. Active Hub & Leaf MAC32 tamper detection + automatic quarantine */
+    g_pdiff_cav.hubs[r_h0].epoch ^= 1ULL; /* simulate silent in-memory hub tamper */
+    check_cond("hub_mac32_tamper_caught_and_quarantined",
+               pdiff_write((uint32_t)r_h0, 123ULL, 1ULL) == PDIFF_ERR_MAC_TAMPER &&
+               pdiff_n3a_get(&g_pdiff_hwm_tbl, (uint32_t)r_h0) == PDIFF_N3A_QUARANTINED);
+    g_pdiff_cav.leaves[r_lf - PDIFF_HUB_COUNT].epoch ^= 1u; /* simulate leaf tamper */
+    check_cond("leaf_mac32_tamper_caught_and_quarantined",
+               pdiff_write((uint32_t)r_lf, 123ULL, 1ULL) == PDIFF_ERR_MAC_TAMPER &&
+               pdiff_n3a_get(&g_pdiff_hwm_tbl, (uint32_t)r_lf) == PDIFF_N3A_QUARANTINED);
+
+    /* 5. L1 20-byte seal exact GF(2) XOR homomorphism across 128 random delta pairs */
     int hom_ok = 1;
     for (uint32_t i = 0u; i < 128u; ++i) {
         uint64_t coord = pdiff_splitmix64((uint64_t)i + 100ULL);
@@ -101,20 +168,19 @@ int main(void) {
     }
     check_cond("l1_seal20_gf2_homomorphism_128", hom_ok == 1);
 
-    /* 5. Sheaf-IPR H^1 != 0 conflict fail-closed rollback (memcmp == 0) */
+    /* 6. Sheaf-IPR H^1 != 0 conflict fail-closed rollback (memcmp == 0) */
     pdiff_init(727000000000ULL, PDIFF_DEFAULT_SEED);
     int32_t ha = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
     int32_t hb = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
     (void)pdiff_write((uint32_t)ha, 123456789ULL, 0x1111222233334444ULL);
     (void)pdiff_write((uint32_t)hb, 123456789ULL, 0x5555666677778888ULL);
-    PdiffCavity12K snap_before;
-    memcpy(&snap_before, &g_pdiff_cav, sizeof(snap_before));
+    memcpy(&g_adv_snap_cav, &g_pdiff_cav, sizeof(g_adv_snap_cav));
     int32_t m_conf = pdiff_merge((uint32_t)ha, (uint32_t)hb);
     check_cond("sheaf_h1_conflict_refused_zero_bytes_mod",
                m_conf == PDIFF_ERR_SHEAF_H1_CONFLICT &&
-               memcmp(&snap_before, &g_pdiff_cav, sizeof(snap_before)) == 0);
+               memcmp(&g_adv_snap_cav, &g_pdiff_cav, sizeof(g_adv_snap_cav)) == 0);
 
-    /* 6. Sheaf-IPR H^1 == 0 disjoint merge commutativity (merge(A,B) == merge(B,A)) */
+    /* 7. Sheaf-IPR H^1 == 0 disjoint merge commutativity (merge(A,B) == merge(B,A)) */
     pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
     int32_t m1 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
     int32_t m2 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
@@ -135,7 +201,7 @@ int main(void) {
     check_cond("sheaf_h0_merge_commutative",
                rc_m12 == PDIFF_OK && rc_m21 == PDIFF_OK && v1_5k == v2_5k && v1_6k == v2_6k);
 
-    /* 7. WAL overflow fail-closed + full 64-step N5 rewind back to virgin base */
+    /* 8. WAL overflow fail-closed + full 64-step N5 rewind back to virgin base */
     pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
     int32_t bw = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
     uint64_t virgin = pdiff_read((uint32_t)bw, 424242ULL);
@@ -151,7 +217,7 @@ int main(void) {
     check_cond("wal_64_step_n5_rewind_exact",
                rew64 == (int32_t)PDIFF_N5_WAL_CAP && pdiff_read((uint32_t)bw, 424242ULL) == virgin);
 
-    /* 8. Hutter 2x MDL 64/64 dummy rejection + overflow edge case */
+    /* 9. Hutter 2x MDL 64/64 dummy rejection + overflow edge case */
     uint32_t dummy_rej = 0u;
     for (uint32_t k = 0u; k < 64u; ++k) {
         uint64_t db = (uint64_t)(k + 1u) * 32ULL;
@@ -162,16 +228,16 @@ int main(void) {
                !pdiff_hutter_mdl_accept(0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL) &&
                pdiff_hutter_mdl_accept(257ULL, 128ULL));
 
-    /* 9. Hub saturation (32 hubs -> 33rd fails closed) & N3a quarantine lock */
+    /* 10. Hub saturation (32 hubs -> 33rd fails closed) & N3a quarantine lock */
     pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
     for (uint32_t h = 0u; h < PDIFF_HUB_COUNT; ++h) {
         if (pdiff_fork(PDIFF_ROOT_PARENT, 0u) < 0) g_failures++;
     }
     check_cond("hub_cavity_saturation_fail_closed", pdiff_fork(PDIFF_ROOT_PARENT, 0u) == PDIFF_ERR_CAVITY_FULL);
-    pdiff_n3a_set(&g_pdiff_n3a, 0u, PDIFF_N3A_QUARANTINED);
+    pdiff_n3a_set_trit(&g_pdiff_hwm_tbl, 0u, PDIFF_N3A_QUARANTINED);
     check_cond("n3a_quarantine_blocks_write", pdiff_write(0u, 100ULL, 1ULL) == PDIFF_ERR_QUARANTINED);
 
-    /* 10. Roofline bus routing sanity */
+    /* 11. Roofline bus routing sanity */
     check_cond("roofline_decide_bus_all_regimes",
                pdiff_decide_bus(16384ULL, 16u, PDIFF_N3A_VACUUM) == PDIFF_BUS_N3A_VACUUM &&
                pdiff_decide_bus(16384ULL, 64u, PDIFF_N3A_N2_DELTA) == PDIFF_BUS_CPU_LOCAL &&

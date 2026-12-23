@@ -2,7 +2,7 @@ CC       ?= gcc
 CLANG    ?= clang
 WASM_CC  ?= clang
 NVCC     ?= nvcc
-CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off
+CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -Wstack-usage=4096
 WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror
 GPU_LOCK := /dev/shm/colony_rtx3070_gpu.lock
 

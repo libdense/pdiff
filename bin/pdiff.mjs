@@ -6,6 +6,9 @@
  * bundled freestanding 0-import `wasm/pdiff.wasm` loaded asynchronously via
  * `await WebAssembly.instantiate(bytes, {})` (WASM_MAINTHREAD_SYNC_4K == 0).
  *
+ * All WASM commands route through bidirectional fail-closed HWM1 / 1-byte-opcode
+ * PdiffBusFrame32 verification (inbound verified BEFORE work, outbound sealed & verified).
+ *
  * Usage:
  *   npx github:libdense/pdiff [verify|fork|write|diff|merge|rewind|bench|bench-fast|file-diff] [options]
  */
@@ -20,6 +23,15 @@ const ROOT = path.resolve(HERE, "..");
 const NATIVE_BIN = path.join(ROOT, "bin", "pdiff");
 const WASM_PATH = path.join(ROOT, "wasm", "pdiff.wasm");
 const DEFAULT_TB = 1099511627776n; // 1 TB virtual manifold
+
+const PDIFF_MAGIC_HWM1 = 0x314d5748;
+const PDIFF_KIND_RESP = 0x31464450;
+const PDIFF_BUS_KIND_RESP = 1;
+const OP_FORK = 2;
+const OP_WRITE = 3;
+const OP_DIFF = 4;
+const OP_MERGE = 5;
+const OP_REWIND = 6;
 
 function hasNative() {
   try {
@@ -38,6 +50,52 @@ async function loadWasmAsync() {
     throw new Error(`pdiff.wasm expected 0 imports, found ${imports.length}`);
   }
   return { ex: instance.exports, wasmBytes: bytes.byteLength };
+}
+
+function readBus32Out(mem, ptr) {
+  const dv = new DataView(mem.buffer, ptr, 32);
+  const magic = dv.getUint32(0, true);
+  const opcode = dv.getUint8(4);
+  const kind = dv.getUint8(5);
+  const hwm_state = dv.getUint8(6);
+  const flags = dv.getUint8(7);
+  const epoch = dv.getUint32(8, true);
+  const arg0 = dv.getUint32(12, true);
+  const arg1 = dv.getBigUint64(16, true);
+  const mac64 = dv.getBigUint64(24, true);
+  if (magic !== PDIFF_MAGIC_HWM1 || kind !== PDIFF_BUS_KIND_RESP || mac64 === 0n) {
+    throw new Error("Outbound PdiffBusFrame32 verification failed");
+  }
+  return {
+    opcode,
+    hwm_state: "0x" + hwm_state.toString(16).padStart(2, "0"),
+    flags,
+    epoch,
+    arg0,
+    arg1,
+    bus32_mac64: "0x" + mac64.toString(16).padStart(16, "0"),
+    hwm1_verified: 1,
+  };
+}
+
+function readHwm64Out(mem, ptr) {
+  const dv = new DataView(mem.buffer, ptr, 64);
+  const magic = dv.getUint32(0, true);
+  const kind = dv.getUint32(4, true);
+  const epoch = dv.getBigUint64(8, true);
+  const hwm_state = dv.getUint32(52, true) & 0xff;
+  const macLo = BigInt(dv.getUint32(56, true));
+  const macHi = BigInt(dv.getUint32(60, true));
+  const mac64 = macLo | (macHi << 32n);
+  if (magic !== PDIFF_MAGIC_HWM1 || kind !== PDIFF_KIND_RESP || mac64 === 0n) {
+    throw new Error("Outbound PdiffHwm1Frame64 verification failed");
+  }
+  return {
+    epoch: Number(epoch),
+    hwm_state: "0x" + hwm_state.toString(16).padStart(2, "0"),
+    hwm1_mac64: "0x" + mac64.toString(16).padStart(16, "0"),
+    hwm1_verified: 1,
+  };
 }
 
 function readSelftestReport(mem, ptr) {
@@ -96,6 +154,7 @@ function readDiffReport(mem, ptr) {
   const w2 = dv.getUint32(32, true);
   const w3 = dv.getUint32(36, true);
   const w4 = dv.getUint32(40, true);
+  const max_heat_flux = dv.getUint32(44, true);
   const delta_bits = dv.getBigUint64(48, true);
   const hex = [w0, w1, w2, w3, w4].map((x) => (x >>> 0).toString(16).padStart(8, "0")).join("");
   return {
@@ -103,6 +162,7 @@ function readDiffReport(mem, ptr) {
     overlap_count,
     h1_obstruction,
     vacuum_skipped,
+    max_heat_flux,
     delta_bits: Number(delta_bits),
     l1_seal: hex,
   };
@@ -177,14 +237,17 @@ async function main() {
   if (opts.cmd === "fork") {
     ex.pdiff_init(opts.bytes, 0n);
     const t0 = performance.now();
-    const bid = ex.pdiff_fork(0xffffffff, 0);
+    const bid = ex.pdiff_wasm_bus32_call(OP_FORK, 0, 0xffffffff, 0n);
     const dt = Math.round((performance.now() - t0) * 1e6);
+    const frame = readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
     const out = {
       cmd: "fork",
       branch_id: bid,
       logical_bytes: Number(opts.bytes),
       base_copy_bytes: 0,
       resident_bytes: ex.pdiff_resident_bytes(),
+      hwm1_verified: frame.hwm1_verified,
+      bus32_mac64: frame.bus32_mac64,
       fork_ns: dt,
       runtime: rt,
     };
@@ -194,11 +257,13 @@ async function main() {
 
   if (opts.cmd === "write") {
     ex.pdiff_init(opts.bytes, 0n);
-    const b0 = ex.pdiff_fork(0xffffffff, 0);
+    const b0 = ex.pdiff_wasm_bus32_call(OP_FORK, 0, 0xffffffff, 0n);
+    readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
     const coord = opts.positional.length > 2 ? BigInt(opts.positional[2]) : 90000000000n;
     const delta = opts.positional.length > 3 ? BigInt(opts.positional[3]) : 0xa5a5a5a55a5a5a5an;
     const before = BigInt.asUintN(64, ex.pdiff_read(b0, coord));
-    const rc = ex.pdiff_write(b0, coord, delta);
+    const rc = ex.pdiff_wasm_hwm1_call(OP_WRITE, b0, coord, delta, 0);
+    const frame = readHwm64Out(ex.memory, ex.pdiff_hwm_out_ptr());
     const after = BigInt.asUintN(64, ex.pdiff_read(b0, coord));
     const out = {
       cmd: "write",
@@ -208,6 +273,9 @@ async function main() {
       before: "0x" + before.toString(16).padStart(16, "0"),
       delta: "0x" + delta.toString(16).padStart(16, "0"),
       after: "0x" + after.toString(16).padStart(16, "0"),
+      hwm1_verified: frame.hwm1_verified,
+      hwm_state: frame.hwm_state,
+      hwm1_mac64: frame.hwm1_mac64,
       runtime: rt,
     };
     console.log(opts.jsonOut ? JSON.stringify(out) : JSON.stringify(out, null, 2));
@@ -216,26 +284,51 @@ async function main() {
 
   if (opts.cmd === "diff" || opts.cmd === "merge" || opts.cmd === "rewind") {
     ex.pdiff_init(opts.bytes, 0n);
-    const b0 = ex.pdiff_fork(0xffffffff, 0);
-    const b1 = ex.pdiff_fork(0xffffffff, 0);
-    ex.pdiff_write(b0, 90000000000n, 0xa5a5a5a55a5a5a5an);
-    ex.pdiff_write(b1, 90000000007n, 0x13579bdf2468ace0n);
+    const b0 = ex.pdiff_wasm_bus32_call(OP_FORK, 0, 0xffffffff, 0n);
+    const b1 = ex.pdiff_wasm_bus32_call(OP_FORK, 0, 0xffffffff, 0n);
+    ex.pdiff_wasm_hwm1_call(OP_WRITE, b0, 90000000000n, 0xa5a5a5a55a5a5a5an, 0);
+    ex.pdiff_wasm_hwm1_call(OP_WRITE, b1, 90000000007n, 0x13579bdf2468ace0n, 0);
     if (opts.cmd === "diff") {
-      const rc = ex.pdiff_diff(b0, b1);
+      const rc = ex.pdiff_wasm_bus32_call(OP_DIFF, 0, b0, BigInt(b1));
+      const frame = readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
       const rep = readDiffReport(ex.memory, ex.pdiff_diff_report_ptr());
-      const out = { cmd: "diff", rc, ...rep, runtime: rt };
+      const out = {
+        cmd: "diff",
+        rc,
+        ...rep,
+        hwm1_verified: frame.hwm1_verified,
+        bus32_mac64: frame.bus32_mac64,
+        runtime: rt,
+      };
       console.log(opts.jsonOut ? JSON.stringify(out) : JSON.stringify(out, null, 2));
       return;
     }
     if (opts.cmd === "merge") {
-      const rc = ex.pdiff_merge(b0, b1);
-      const out = { cmd: "merge", rc, sheaf_h1: rc === 0 ? 0 : 1, dst: b0, src: b1, runtime: rt };
+      const rc = ex.pdiff_wasm_bus32_call(OP_MERGE, 0, b0, BigInt(b1));
+      const frame = readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
+      const out = {
+        cmd: "merge",
+        rc,
+        sheaf_h1: rc === 0 ? 0 : 1,
+        dst: b0,
+        src: b1,
+        hwm1_verified: frame.hwm1_verified,
+        bus32_mac64: frame.bus32_mac64,
+        runtime: rt,
+      };
       console.log(opts.jsonOut ? JSON.stringify(out) : JSON.stringify(out, null, 2));
       return;
     }
     const steps = opts.positional.length > 1 ? Number(opts.positional[1]) : 0;
-    const rew = ex.pdiff_rewind(steps);
-    const out = { cmd: "rewind", rewound: rew, runtime: rt };
+    const rew = ex.pdiff_wasm_bus32_call(OP_REWIND, 0, steps, 0n);
+    const frame = readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
+    const out = {
+      cmd: "rewind",
+      rewound: rew,
+      hwm1_verified: frame.hwm1_verified,
+      bus32_mac64: frame.bus32_mac64,
+      runtime: rt,
+    };
     console.log(opts.jsonOut ? JSON.stringify(out) : JSON.stringify(out, null, 2));
     return;
   }

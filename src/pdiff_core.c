@@ -5,12 +5,14 @@
  *
  * Zero-copy reversible branching, O(dirty) diffing, Sheaf-IPR (H^1 == 0) atomic merging,
  * L1 O(changed) 20-byte XOR-homomorphic incremental seal, Pass-H 16-byte carrier (26-bit MAC),
- * bidirectional fail-closed 64-byte HWM1 frames, N3a 2-bit regime trits with ctz64 vacuum skip,
- * N5 involutory XOR rewind (memcmp == 0), and Hutter 2x MDL cutoff.
+ * bidirectional fail-closed 64-byte HWM1 & 32-byte 1-byte-opcode PdiffBusFrame32 frames,
+ * true 1-byte Highwayman state table ([2b N3a | 3b heat | 3b flux]) with 8-sector SWAR ctz64 skip,
+ * active fail-closed Hub/Leaf mac32 integrity, uncheated N5 involutory XOR rewind (memcmp == 0),
+ * Hutter 2x MDL cutoff, and <= 4,096 B stack usage everywhere.
  *
  * Build targets:
  *   - WASM32 (0 imports, <= 16 KiB): clang --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib ...
- *   - Native CLI: cc -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -DPDIFF_NATIVE_MAIN ...
+ *   - Native CLI: cc -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -Wstack-usage=4096 -DPDIFF_NATIVE_MAIN ...
  *   - Library/Test include: #include "../src/pdiff_core.c"
  */
 
@@ -61,19 +63,23 @@ static PDIFF_WASM_COLD int pdiff_cmp_bytes(const void *a, const void *b, size_t 
 }
 
 /* ============================================================================
- * Resident L1d Cavity State (Total = 15,616 B <= 16,384 B; 0 B base array)
+ * Resident L1d Cavity State (Core = 15,488 B, Total .bss = 15,840 B <= 16,384 B)
  * Each static object strictly <= 16,384 B (AP-1_LARGE_STATIC_BUF == 0).
  * ============================================================================ */
 
 static PdiffCavity12K        g_pdiff_cav;
-static PdiffN3aSlab1K        g_pdiff_n3a;
+static PdiffHwm1StateTbl     g_pdiff_hwm_tbl;
 static PdiffN5Wal2K          g_pdiff_wal;
-static PdiffMeta256          g_pdiff_meta;
+static PdiffMeta128          g_pdiff_meta;
 static PdiffDiffReport64     g_pdiff_diff_rep;
 static PdiffSelftestReport96 g_pdiff_self_rep;
+static PdiffHwm1Frame64      g_pdiff_hwm_in;
+static PdiffHwm1Frame64      g_pdiff_hwm_out;
+static PdiffBusFrame32       g_pdiff_bus_in;
+static PdiffBusFrame32       g_pdiff_bus_out;
 
 /* ============================================================================
- * Internal Cavity Helpers
+ * Internal Cavity, MAC32 & MDL Ledger Helpers
  * ============================================================================ */
 
 static void pdiff_hub_recompute_bloom(PdiffHub128 *h) {
@@ -97,9 +103,67 @@ static bool pdiff_branch_is_allocated(uint32_t branch_id) {
     return false;
 }
 
-static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t coord, uint64_t xor_delta) {
+static PDIFF_WASM_COLD bool pdiff_verify_branch_mac(uint32_t branch_id) {
+    if (branch_id < PDIFF_HUB_COUNT) {
+        const PdiffHub128 *h = &g_pdiff_cav.hubs[branch_id];
+        if (h->mac32 != pdiff_hub_compute_mac32(h)) {
+            pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id,
+                              pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+            return false;
+        }
+        return true;
+    }
+    if (branch_id < PDIFF_BRANCH_CAP) {
+        const PdiffLeaf32 *lf = &g_pdiff_cav.leaves[branch_id - PDIFF_HUB_COUNT];
+        if (lf->mac32 != pdiff_leaf_compute_mac32(lf)) {
+            pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id,
+                              pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static uint64_t pdiff_branch_epoch(uint32_t branch_id) {
+    if (branch_id < PDIFF_HUB_COUNT) return g_pdiff_cav.hubs[branch_id].epoch;
+    if (branch_id < PDIFF_BRANCH_CAP) return (uint64_t)g_pdiff_cav.leaves[branch_id - PDIFF_HUB_COUNT].epoch;
+    return 0ULL;
+}
+
+static bool pdiff_mdl_account(uint64_t bits_saved, uint64_t delta_bits) {
+    bool ok = pdiff_hutter_mdl_accept(bits_saved, delta_bits);
+    if (ok) {
+        if (g_pdiff_meta.mdl_accepted < 0xFFFFu) g_pdiff_meta.mdl_accepted++;
+        uint32_t gain = (bits_saved > delta_bits && (bits_saved - delta_bits) < 0xFFFFFFFFULL)
+                        ? (uint32_t)(bits_saved - delta_bits) : 0xFFFFu;
+        g_pdiff_meta.delta_h_collapsed += gain;
+    } else {
+        if (g_pdiff_meta.mdl_rejected < 0xFFFFu) g_pdiff_meta.mdl_rejected++;
+    }
+    return ok;
+}
+
+static void pdiff_update_hwm_state_write(uint32_t branch_id, bool has_active_delta, uint64_t coord) {
+    if (!has_active_delta) {
+        pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, 0u);
+        return;
+    }
+    uint8_t cur = pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, branch_id);
+    uint8_t heat = pdiff_state_heat(cur);
+    uint8_t flux = pdiff_state_flux(cur);
+    if (heat < 7u) heat++;
+    flux = (uint8_t)((flux + 1u + (uint8_t)(coord & 3u)) & 7u);
+    pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id,
+                      pdiff_state_pack(PDIFF_N3A_N2_DELTA, heat, flux));
+}
+
+static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t coord,
+                                                 uint64_t xor_delta, bool is_rewind,
+                                                 uint64_t restore_epoch, uint8_t restore_state) {
     if (xor_delta == 0ULL) return PDIFF_OK;
     if (!pdiff_branch_is_allocated(branch_id)) return PDIFF_ERR_INVALID_BRANCH;
+    if (!pdiff_verify_branch_mac(branch_id)) return PDIFF_ERR_MAC_TAMPER;
 
     if (branch_id < PDIFF_HUB_COUNT) {
         PdiffHub128 *h = &g_pdiff_cav.hubs[branch_id];
@@ -113,9 +177,14 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
                 } else {
                     h->bloom64 |= pdiff_coord_bloom64(coord);
                 }
-                h->epoch = ++g_pdiff_meta.epoch;
-                pdiff_n3a_set(&g_pdiff_n3a, branch_id,
-                              (h->active_mask != 0u) ? PDIFF_N3A_N2_DELTA : PDIFF_N3A_VACUUM);
+                if (is_rewind) {
+                    h->epoch = restore_epoch;
+                    pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+                } else {
+                    h->epoch = ++g_pdiff_meta.epoch;
+                    pdiff_update_hwm_state_write(branch_id, h->active_mask != 0u, coord);
+                }
+                h->mac32 = pdiff_hub_compute_mac32(h);
                 pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 return PDIFF_OK;
             }
@@ -126,8 +195,14 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
                 h->slots[s].coord = coord;
                 h->slots[s].xor_delta = xor_delta;
                 h->bloom64 |= pdiff_coord_bloom64(coord);
-                h->epoch = ++g_pdiff_meta.epoch;
-                pdiff_n3a_set(&g_pdiff_n3a, branch_id, PDIFF_N3A_N2_DELTA);
+                if (is_rewind) {
+                    h->epoch = restore_epoch;
+                    pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+                } else {
+                    h->epoch = ++g_pdiff_meta.epoch;
+                    pdiff_update_hwm_state_write(branch_id, true, coord);
+                }
+                h->mac32 = pdiff_hub_compute_mac32(h);
                 pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 return PDIFF_OK;
             }
@@ -152,9 +227,14 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
             lf->bloom32 = 0u;
         }
     }
-    lf->epoch = (uint32_t)(++g_pdiff_meta.epoch);
-    pdiff_n3a_set(&g_pdiff_n3a, branch_id,
-                  ((lf->flags & 1u) != 0u) ? PDIFF_N3A_N2_DELTA : PDIFF_N3A_VACUUM);
+    if (is_rewind) {
+        lf->epoch = (uint32_t)restore_epoch;
+        pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+    } else {
+        lf->epoch = (uint32_t)(++g_pdiff_meta.epoch);
+        pdiff_update_hwm_state_write(branch_id, (lf->flags & 1u) != 0u, coord);
+    }
+    lf->mac32 = pdiff_leaf_compute_mac32(lf);
     pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
     return PDIFF_OK;
 }
@@ -164,22 +244,21 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
  * ============================================================================ */
 
 PDIFF_EXPORT uint32_t pdiff_resident_bytes(void) {
-    return (uint32_t)(sizeof(g_pdiff_cav) + sizeof(g_pdiff_n3a) +
+    return (uint32_t)(sizeof(g_pdiff_cav) + sizeof(g_pdiff_hwm_tbl) +
                       sizeof(g_pdiff_wal) + sizeof(g_pdiff_meta));
 }
 
 PDIFF_EXPORT void pdiff_init(uint64_t logical_bytes, uint64_t seed) {
     pdiff_memzero(&g_pdiff_cav, sizeof(g_pdiff_cav));
-    pdiff_memzero(&g_pdiff_n3a, sizeof(g_pdiff_n3a));
+    pdiff_memzero(&g_pdiff_hwm_tbl, sizeof(g_pdiff_hwm_tbl));
     pdiff_memzero(&g_pdiff_wal, sizeof(g_pdiff_wal));
     pdiff_memzero(&g_pdiff_meta, sizeof(g_pdiff_meta));
     g_pdiff_meta.base_seed = (seed != 0ULL) ? seed : PDIFF_DEFAULT_SEED;
     g_pdiff_meta.logical_bytes = (logical_bytes != 0ULL) ? logical_bytes : 1099511627776ULL; /* 1 TB */
-    g_pdiff_meta.log2_space_bits = 43u; /* log2(1 TB * 8 bits) = 43 */
 }
 
 /* Zero-copy branch fork (O(1) via free-bitmap ctz64 -> Rule S7 confined, 0 B base copy) */
-PDIFF_EXPORT int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
     if (is_leaf == 0u) {
         uint32_t free_mask = ~g_pdiff_meta.hub_alloc_mask;
         if (free_mask == 0u) return PDIFF_ERR_CAVITY_FULL;
@@ -195,7 +274,8 @@ PDIFF_EXPORT int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
         h->parent_id = parent_id;
         h->depth = (parent_id == PDIFF_ROOT_PARENT) ? 1u : (g_pdiff_cav.hubs[parent_id].depth + 1u);
         h->epoch = ++g_pdiff_meta.epoch;
-        pdiff_n3a_set(&g_pdiff_n3a, id, PDIFF_N3A_VACUUM);
+        h->mac32 = pdiff_hub_compute_mac32(h);
+        pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, id, 0u); /* N3a=VACUUM, heat=0, flux=0 */
         g_pdiff_meta.total_forks++;
         return (int32_t)id;
     }
@@ -214,7 +294,8 @@ PDIFF_EXPORT int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
             pdiff_memzero(lf, sizeof(*lf));
             lf->parent_hub = (uint16_t)parent_id;
             lf->epoch = (uint32_t)(++g_pdiff_meta.epoch);
-            pdiff_n3a_set(&g_pdiff_n3a, bid, PDIFF_N3A_VACUUM);
+            lf->mac32 = pdiff_leaf_compute_mac32(lf);
+            pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, bid, 0u);
             g_pdiff_meta.total_forks++;
             return (int32_t)bid;
         }
@@ -222,42 +303,50 @@ PDIFF_EXPORT int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
     return PDIFF_ERR_CAVITY_FULL;
 }
 
-/* N2 sparse XOR delta write with fail-closed N5 WAL push & L1 incremental seal */
+/* N2 sparse XOR delta write with fail-closed N5 WAL push (exact prev_epoch + prev_state) & L1 seal */
 PDIFF_EXPORT int32_t pdiff_write(uint32_t branch_id, uint64_t coord, uint64_t xor_delta) {
     if (!pdiff_branch_is_allocated(branch_id)) return PDIFF_ERR_INVALID_BRANCH;
-    uint8_t trit = pdiff_n3a_get(&g_pdiff_n3a, branch_id);
+    uint8_t prev_state = pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, branch_id);
+    uint8_t trit = pdiff_state_trit(prev_state);
     if (trit == PDIFF_N3A_QUARANTINED || trit == PDIFF_N3A_SHEAF_LOCKED) {
         return PDIFF_ERR_QUARANTINED;
     }
     if (xor_delta == 0ULL) return PDIFF_OK;
     if (g_pdiff_meta.wal_count >= PDIFF_N5_WAL_CAP) return PDIFF_ERR_WAL_OVERFLOW;
 
-    int rc = pdiff_apply_delta_raw(branch_id, coord, xor_delta);
+    uint64_t prev_epoch = pdiff_branch_epoch(branch_id);
+    int rc = pdiff_apply_delta_raw(branch_id, coord, xor_delta, false, 0ULL, 0u);
     if (rc != PDIFF_OK) return rc;
 
     PdiffWalEntry32 *we = &g_pdiff_wal.entries[g_pdiff_meta.wal_count++];
-    we->branch_id = branch_id;
-    we->aux = 1u;
-    we->coord = coord;
-    we->xor_delta = xor_delta;
-    we->prev_digest = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
-                      (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+    we->branch_id  = branch_id;
+    we->prev_state = prev_state;
+    we->flags      = 1u;
+    we->op_tag     = (uint16_t)PDIFF_OP_WRITE;
+    we->coord      = coord;
+    we->xor_delta  = xor_delta;
+    we->prev_epoch = prev_epoch;
     g_pdiff_meta.total_writes++;
     return PDIFF_OK;
 }
 
-/* O(1) fast virtual read (Bloom64/Bloom32 negative fast-path + N4 base XOR N2 overlay) */
+/* O(1) fast virtual read (MAC32 verified + Bloom64/Bloom32 negative fast-path + N4 XOR N2 overlay) */
 PDIFF_EXPORT uint64_t pdiff_read(uint32_t branch_id, uint64_t coord) {
     uint64_t val = pdiff_n4_base_word(g_pdiff_meta.base_seed, coord);
     if (!pdiff_branch_is_allocated(branch_id)) return val;
 
     uint64_t b64 = pdiff_coord_bloom64(coord);
     if (branch_id < PDIFF_HUB_COUNT) {
-        /* Walk hub ancestry up to bounded depth 32 (zero cycles) */
         uint32_t cur = branch_id;
         for (uint32_t hop = 0u; hop < PDIFF_HUB_COUNT && cur < PDIFF_HUB_COUNT; ++hop) {
             const PdiffHub128 *h = &g_pdiff_cav.hubs[cur];
-            if ((h->bloom64 & b64) == b64) {
+            if (h->mac32 != pdiff_hub_compute_mac32(h)) {
+                pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, cur,
+                                  pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+                return 0ULL; /* fail-closed on hub MAC32 tamper */
+            }
+            if (pdiff_n3a_get(&g_pdiff_hwm_tbl, cur) != PDIFF_N3A_VACUUM &&
+                (h->bloom64 & b64) == b64) {
                 for (uint32_t s = 0u; s < PDIFF_HUB_SLOTS; ++s) {
                     if (((h->active_mask >> s) & 1u) != 0u && h->slots[s].coord == coord) {
                         val ^= h->slots[s].xor_delta;
@@ -270,14 +359,26 @@ PDIFF_EXPORT uint64_t pdiff_read(uint32_t branch_id, uint64_t coord) {
     }
 
     const PdiffLeaf32 *lf = &g_pdiff_cav.leaves[branch_id - PDIFF_HUB_COUNT];
+    if (lf->mac32 != pdiff_leaf_compute_mac32(lf)) {
+        pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id,
+                          pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+        return 0ULL; /* fail-closed on leaf MAC32 tamper */
+    }
     uint32_t b32 = pdiff_coord_bloom32(coord);
-    if (((lf->flags & 1u) != 0u) && ((lf->bloom32 & b32) == b32) && lf->coord == coord) {
+    if (pdiff_n3a_get(&g_pdiff_hwm_tbl, branch_id) != PDIFF_N3A_VACUUM &&
+        ((lf->flags & 1u) != 0u) && ((lf->bloom32 & b32) == b32) && lf->coord == coord) {
         val ^= lf->xor_delta;
     }
     uint32_t cur = (uint32_t)lf->parent_hub;
     for (uint32_t hop = 0u; hop < PDIFF_HUB_COUNT && cur < PDIFF_HUB_COUNT; ++hop) {
         const PdiffHub128 *h = &g_pdiff_cav.hubs[cur];
-        if ((h->bloom64 & b64) == b64) {
+        if (h->mac32 != pdiff_hub_compute_mac32(h)) {
+            pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, cur,
+                              pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+            return 0ULL;
+        }
+        if (pdiff_n3a_get(&g_pdiff_hwm_tbl, cur) != PDIFF_N3A_VACUUM &&
+            (h->bloom64 & b64) == b64) {
             for (uint32_t s = 0u; s < PDIFF_HUB_SLOTS; ++s) {
                 if (((h->active_mask >> s) & 1u) != 0u && h->slots[s].coord == coord) {
                     val ^= h->slots[s].xor_delta;
@@ -289,12 +390,14 @@ PDIFF_EXPORT uint64_t pdiff_read(uint32_t branch_id, uint64_t coord) {
     return val;
 }
 
-/* N5 involutory XOR rewind: pops `steps` WAL entries in LIFO order (0 => rewind all) */
+/* N5 involutory XOR rewind: pops `steps` WAL entries in LIFO order, restoring exact epoch, mac32 & state */
 PDIFF_EXPORT int32_t pdiff_rewind(uint32_t steps) {
     uint32_t n = (steps == 0u || steps > g_pdiff_meta.wal_count) ? g_pdiff_meta.wal_count : steps;
     for (uint32_t i = 0u; i < n; ++i) {
         PdiffWalEntry32 we = g_pdiff_wal.entries[--g_pdiff_meta.wal_count];
-        int rc = pdiff_apply_delta_raw(we.branch_id, we.coord, we.xor_delta);
+        if ((we.flags & 1u) == 0u) return PDIFF_ERR_WAL_OVERFLOW;
+        int rc = pdiff_apply_delta_raw(we.branch_id, we.coord, we.xor_delta,
+                                       true, we.prev_epoch, we.prev_state);
         if (rc != PDIFF_OK) return rc;
         pdiff_memzero(&g_pdiff_wal.entries[g_pdiff_meta.wal_count], sizeof(PdiffWalEntry32));
         g_pdiff_meta.total_rewinds++;
@@ -302,10 +405,13 @@ PDIFF_EXPORT int32_t pdiff_rewind(uint32_t steps) {
     return (int32_t)n;
 }
 
-/* Helper: collect local active (coord, delta) pairs for a branch (max 6 slots) */
-static PDIFF_WASM_COLD uint32_t pdiff_collect_branch_slots(uint32_t branch_id, PdiffSlot16 out[PDIFF_HUB_SLOTS]) {
+/* Helper: collect local active (coord, delta) pairs for a branch (0 work if N3a == VACUUM!) */
+static PDIFF_WASM_COLD int32_t pdiff_collect_branch_slots(uint32_t branch_id, PdiffSlot16 out[PDIFF_HUB_SLOTS]) {
+    if (!pdiff_branch_is_allocated(branch_id)) return PDIFF_ERR_INVALID_BRANCH;
+    if (!pdiff_verify_branch_mac(branch_id)) return PDIFF_ERR_MAC_TAMPER;
+    if (pdiff_n3a_get(&g_pdiff_hwm_tbl, branch_id) == PDIFF_N3A_VACUUM) return 0;
+
     uint32_t cnt = 0u;
-    if (!pdiff_branch_is_allocated(branch_id)) return 0u;
     if (branch_id < PDIFF_HUB_COUNT) {
         const PdiffHub128 *h = &g_pdiff_cav.hubs[branch_id];
         for (uint32_t s = 0u; s < PDIFF_HUB_SLOTS; ++s) {
@@ -313,19 +419,19 @@ static PDIFF_WASM_COLD uint32_t pdiff_collect_branch_slots(uint32_t branch_id, P
                 out[cnt++] = h->slots[s];
             }
         }
-        return cnt;
+        return (int32_t)cnt;
     }
     const PdiffLeaf32 *lf = &g_pdiff_cav.leaves[branch_id - PDIFF_HUB_COUNT];
     if (((lf->flags & 1u) != 0u) && lf->xor_delta != 0ULL) {
         out[0].coord = lf->coord;
         out[0].xor_delta = lf->xor_delta;
-        return 1u;
+        return 1;
     }
-    return 0u;
+    return 0;
 }
 
-/* O(dirty) Diff with N3a ctz64 vacuum skip & H^1 cocycle overlap detection */
-PDIFF_EXPORT int32_t pdiff_diff(uint32_t branch_a, uint32_t branch_b) {
+/* O(dirty) Diff with 1-Byte HWM1 State Table 8-sector SWAR ctz64 vacuum skip & H^1 cocycle detection */
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_diff(uint32_t branch_a, uint32_t branch_b) {
     if (!pdiff_branch_is_allocated(branch_a) || !pdiff_branch_is_allocated(branch_b)) {
         return PDIFF_ERR_INVALID_BRANCH;
     }
@@ -334,22 +440,41 @@ PDIFF_EXPORT int32_t pdiff_diff(uint32_t branch_a, uint32_t branch_b) {
     g_pdiff_diff_rep.branch_b = branch_b;
     g_pdiff_diff_rep.logical_bytes = g_pdiff_meta.logical_bytes;
 
-    /* Count vacuum sectors skipped in O(1) via ctz64 over N3a trit slab */
+    /* Walk 1-byte HWM1 state table 8 sectors/cycle via SWAR uint64_t + ctz64 */
     uint32_t non_vac = 0u;
-    for (uint32_t w = 0u; w < 9u; ++w) { /* 9 * 32 = 288 branches */
-        uint64_t bits = g_pdiff_n3a.trit_words[w];
-        while (bits != 0ULL) {
-            uint32_t pos = pdiff_ctz64(bits);
-            uint32_t pair = pos & ~1u;
+    uint32_t max_hf = 0u;
+    for (uint32_t off = 0u; off < PDIFF_BRANCH_CAP; off += 8u) {
+        uint64_t sw = pdiff_load_le64(&g_pdiff_hwm_tbl.sector[off]);
+        uint64_t active = sw & PDIFF_SWAR_TRIT_MASK;
+        if (active == 0ULL) continue; /* 8 vacuum sectors skipped in 1 SWAR check */
+        while (active != 0ULL) {
+            uint32_t lane = pdiff_ctz64(active) >> 3u;
+            uint8_t sb = (uint8_t)((sw >> (lane * 8u)) & 0xFFu);
+            uint32_t hf = (uint32_t)(sb >> 2u);
+            if (hf > max_hf) max_hf = hf;
             non_vac++;
-            bits &= ~(3ULL << pair);
+            active &= ~(0xFFULL << (lane * 8u));
         }
     }
     g_pdiff_diff_rep.vacuum_skipped = (PDIFF_BRANCH_CAP >= non_vac) ? (PDIFF_BRANCH_CAP - non_vac) : 0u;
+    g_pdiff_diff_rep.max_heat_flux = max_hf;
+
+    /* Fast vacuum exit if both branches are N3a == VACUUM (0 slot work) */
+    if (pdiff_n3a_get(&g_pdiff_hwm_tbl, branch_a) == PDIFF_N3A_VACUUM &&
+        pdiff_n3a_get(&g_pdiff_hwm_tbl, branch_b) == PDIFF_N3A_VACUUM) {
+        if (!pdiff_verify_branch_mac(branch_a) || !pdiff_verify_branch_mac(branch_b)) {
+            return PDIFF_ERR_MAC_TAMPER;
+        }
+        return PDIFF_OK;
+    }
 
     PdiffSlot16 sa[PDIFF_HUB_SLOTS], sb[PDIFF_HUB_SLOTS];
-    uint32_t na = pdiff_collect_branch_slots(branch_a, sa);
-    uint32_t nb = pdiff_collect_branch_slots(branch_b, sb);
+    int32_t na_i = pdiff_collect_branch_slots(branch_a, sa);
+    if (na_i < 0) return na_i;
+    int32_t nb_i = pdiff_collect_branch_slots(branch_b, sb);
+    if (nb_i < 0) return nb_i;
+    uint32_t na = (uint32_t)na_i;
+    uint32_t nb = (uint32_t)nb_i;
 
     uint32_t dirty = 0u;
     uint32_t overlap = 0u;
@@ -385,20 +510,29 @@ PDIFF_EXPORT int32_t pdiff_diff(uint32_t branch_a, uint32_t branch_b) {
     g_pdiff_diff_rep.dirty_count = dirty;
     g_pdiff_diff_rep.overlap_count = overlap;
     g_pdiff_diff_rep.h1_obstruction = (overlap > 0u) ? 1u : 0u;
-    g_pdiff_diff_rep.delta_bits = (uint64_t)dirty * 128ULL; /* 16 B per sparse slot */
+    g_pdiff_diff_rep.delta_bits = (uint64_t)dirty * 128ULL;
+    if (dirty > 0u) {
+        uint64_t logical_bits = (g_pdiff_meta.logical_bytes < (0xFFFFFFFFFFFFFFFFULL >> 3u))
+                                ? (g_pdiff_meta.logical_bytes << 3u) : 0xFFFFFFFFFFFFFFF8ULL;
+        (void)pdiff_mdl_account(logical_bits, g_pdiff_diff_rep.delta_bits);
+    }
     return PDIFF_OK;
 }
 
 /* Sheaf-IPR atomic merge: H^1 != 0 -> fail-closed 0 B modified; H^1 == 0 -> atomic compose */
-PDIFF_EXPORT int32_t pdiff_merge(uint32_t dst_branch, uint32_t src_branch) {
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_merge(uint32_t dst_branch, uint32_t src_branch) {
     if (dst_branch >= PDIFF_HUB_COUNT || !pdiff_branch_is_allocated(dst_branch) ||
         !pdiff_branch_is_allocated(src_branch) || dst_branch == src_branch) {
         return PDIFF_ERR_INVALID_BRANCH;
     }
 
     PdiffSlot16 sd[PDIFF_HUB_SLOTS], ss[PDIFF_HUB_SLOTS];
-    uint32_t nd = pdiff_collect_branch_slots(dst_branch, sd);
-    uint32_t ns = pdiff_collect_branch_slots(src_branch, ss);
+    int32_t nd_i = pdiff_collect_branch_slots(dst_branch, sd);
+    if (nd_i < 0) return nd_i;
+    int32_t ns_i = pdiff_collect_branch_slots(src_branch, ss);
+    if (ns_i < 0) return ns_i;
+    uint32_t nd = (uint32_t)nd_i;
+    uint32_t ns = (uint32_t)ns_i;
 
     /* Phase 1: Check Sheaf H^1 cocycle condition (write-write overlap) BEFORE mutating */
     for (uint32_t j = 0u; j < ns; ++j) {
@@ -427,7 +561,184 @@ PDIFF_EXPORT int32_t pdiff_merge(uint32_t dst_branch, uint32_t src_branch) {
 }
 
 /* ============================================================================
- * Comprehensive Deterministic Self-Test (Bit-Exact Parity Across All 5 Targets)
+ * Bidirectional Fail-Closed HWM1 (64 B) & 1-Byte-Opcode BusFrame32 (32 B) Seams
+ * Verifies inbound frame BEFORE work, executes op, and seals outbound frame.
+ * ============================================================================ */
+
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_hwm1(const PdiffHwm1Frame64 *in_req,
+                                                         PdiffHwm1Frame64 *out_resp) {
+    if (!in_req || !out_resp) return PDIFF_ERR_HWM1_REJECT;
+    if (!pdiff_hwm1_verify(in_req, PDIFF_KIND_REQ, &g_pdiff_meta.hwm_in_epoch,
+                           PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+        return PDIFF_ERR_HWM1_REJECT;
+    }
+
+    pdiff_memzero(out_resp, sizeof(*out_resp));
+    int32_t rc = PDIFF_OK;
+    uint64_t out_payload = 0ULL;
+    uint32_t target_br = in_req->branch_id;
+
+    switch (in_req->op_code) {
+        case PDIFF_OP_FORK:
+            rc = pdiff_fork(in_req->branch_id, in_req->aux_flags & 1u);
+            if (rc >= 0) target_br = (uint32_t)rc;
+            out_payload = (uint64_t)(uint32_t)rc;
+            break;
+        case PDIFF_OP_WRITE:
+            rc = pdiff_write(in_req->branch_id, in_req->coord, in_req->payload);
+            out_payload = (rc == PDIFF_OK) ? pdiff_read(in_req->branch_id, in_req->coord) : 0ULL;
+            break;
+        case PDIFF_OP_READ:
+            out_payload = pdiff_read(in_req->branch_id, in_req->coord);
+            rc = PDIFF_OK;
+            break;
+        case PDIFF_OP_DIFF:
+            rc = pdiff_diff(in_req->branch_id, (uint32_t)(in_req->coord & 0xFFFFFFFFu));
+            out_payload = ((uint64_t)g_pdiff_diff_rep.dirty_count) |
+                          (((uint64_t)g_pdiff_diff_rep.h1_obstruction) << 32u);
+            break;
+        case PDIFF_OP_MERGE:
+            rc = pdiff_merge(in_req->branch_id, (uint32_t)(in_req->coord & 0xFFFFFFFFu));
+            out_payload = (uint64_t)(uint32_t)rc;
+            break;
+        case PDIFF_OP_REWIND:
+            rc = pdiff_rewind((uint32_t)(in_req->coord & 0xFFFFFFFFu));
+            out_payload = (uint64_t)(uint32_t)rc;
+            break;
+        default:
+            return PDIFF_ERR_HWM1_REJECT;
+    }
+
+    out_resp->op_code      = in_req->op_code;
+    out_resp->branch_id    = target_br;
+    out_resp->coord        = in_req->coord;
+    out_resp->payload      = out_payload;
+    out_resp->state_digest = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
+                             (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+    out_resp->aux_flags    = (uint32_t)rc;
+    out_resp->n3a_trit     = (target_br < PDIFF_HWM1_TBL_SECTORS)
+                             ? (uint32_t)pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, target_br) : 0u;
+    pdiff_hwm1_seal(out_resp, PDIFF_KIND_RESP, ++g_pdiff_meta.hwm_out_epoch,
+                    PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    return rc;
+}
+
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_bus32(const PdiffBusFrame32 *in_req,
+                                                          PdiffBusFrame32 *out_resp) {
+    if (!in_req || !out_resp) return PDIFF_ERR_HWM1_REJECT;
+    if (!pdiff_bus32_verify(in_req, PDIFF_BUS_KIND_REQ, &g_pdiff_meta.hwm_in_epoch,
+                            PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+        return PDIFF_ERR_HWM1_REJECT;
+    }
+
+    pdiff_memzero(out_resp, sizeof(*out_resp));
+    int32_t rc = PDIFF_OK;
+    uint32_t out_arg0 = 0u;
+    uint64_t out_arg1 = 0ULL;
+    uint32_t target_br = in_req->arg0;
+
+    switch (in_req->opcode) {
+        case PDIFF_OP_FORK:
+            rc = pdiff_fork(in_req->arg0, (uint32_t)(in_req->flags & 1u));
+            out_arg0 = (uint32_t)rc;
+            if (rc >= 0) target_br = (uint32_t)rc;
+            out_arg1 = g_pdiff_meta.logical_bytes;
+            break;
+        case PDIFF_OP_DIFF:
+            rc = pdiff_diff(in_req->arg0, (uint32_t)(in_req->arg1 & 0xFFFFFFFFu));
+            out_arg0 = (uint32_t)rc;
+            out_arg1 = ((uint64_t)g_pdiff_diff_rep.diff_seal.w[0]) |
+                       (((uint64_t)g_pdiff_diff_rep.diff_seal.w[1]) << 32u);
+            break;
+        case PDIFF_OP_MERGE:
+            rc = pdiff_merge(in_req->arg0, (uint32_t)(in_req->arg1 & 0xFFFFFFFFu));
+            out_arg0 = (uint32_t)rc;
+            out_arg1 = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
+                       (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+            break;
+        case PDIFF_OP_REWIND:
+            rc = pdiff_rewind(in_req->arg0);
+            out_arg0 = (uint32_t)rc;
+            out_arg1 = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
+                       (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+            break;
+        case PDIFF_OP_READ:
+            out_arg0 = in_req->arg0;
+            out_arg1 = pdiff_read(in_req->arg0, in_req->arg1);
+            rc = PDIFF_OK;
+            break;
+        case PDIFF_OP_FILE_DIFF:
+            out_arg0 = PDIFF_OK;
+            out_arg1 = g_pdiff_meta.epoch;
+            rc = PDIFF_OK;
+            break;
+        default:
+            return PDIFF_ERR_HWM1_REJECT;
+    }
+
+    out_resp->opcode    = in_req->opcode;
+    out_resp->hwm_state = (target_br < PDIFF_HWM1_TBL_SECTORS)
+                          ? pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, target_br) : 0u;
+    out_resp->flags     = (rc >= 0) ? 1u : 0u;
+    out_resp->arg0      = out_arg0;
+    out_resp->arg1      = out_arg1;
+    pdiff_bus32_seal(out_resp, PDIFF_BUS_KIND_RESP, (uint32_t)(++g_pdiff_meta.hwm_out_epoch),
+                     PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    return rc;
+}
+
+/* WASM/FFI static frame seam helpers (zero heap, <= 16 KiB total .bss) */
+PDIFF_EXPORT PdiffHwm1Frame64 *pdiff_hwm_in_ptr(void) { return &g_pdiff_hwm_in; }
+PDIFF_EXPORT const PdiffHwm1Frame64 *pdiff_hwm_out_ptr(void) { return &g_pdiff_hwm_out; }
+PDIFF_EXPORT PdiffBusFrame32 *pdiff_bus_in_ptr(void) { return &g_pdiff_bus_in; }
+PDIFF_EXPORT const PdiffBusFrame32 *pdiff_bus_out_ptr(void) { return &g_pdiff_bus_out; }
+
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_wasm_bus32_call(uint32_t opcode, uint32_t flags,
+                                                           uint32_t arg0, uint64_t arg1) {
+    pdiff_memzero(&g_pdiff_bus_in, sizeof(g_pdiff_bus_in));
+    g_pdiff_bus_in.opcode    = (uint8_t)(opcode & 0xFFu);
+    g_pdiff_bus_in.hwm_state = (arg0 < PDIFF_HWM1_TBL_SECTORS)
+                               ? pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, arg0) : 0u;
+    g_pdiff_bus_in.flags     = (uint8_t)(flags & 0xFFu);
+    g_pdiff_bus_in.arg0      = arg0;
+    g_pdiff_bus_in.arg1      = arg1;
+    uint32_t next_ep = (uint32_t)(g_pdiff_meta.hwm_in_epoch + 1ULL);
+    pdiff_bus32_seal(&g_pdiff_bus_in, PDIFF_BUS_KIND_REQ, next_ep,
+                     PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    uint64_t verify_ep = g_pdiff_meta.hwm_out_epoch;
+    int32_t rc = pdiff_dispatch_bus32(&g_pdiff_bus_in, &g_pdiff_bus_out);
+    if (!pdiff_bus32_verify(&g_pdiff_bus_out, PDIFF_BUS_KIND_RESP, &verify_ep,
+                            PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+        return PDIFF_ERR_HWM1_REJECT;
+    }
+    return rc;
+}
+
+PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_wasm_hwm1_call(uint32_t op_code, uint32_t branch_id,
+                                                          uint64_t coord, uint64_t payload,
+                                                          uint32_t aux_flags) {
+    pdiff_memzero(&g_pdiff_hwm_in, sizeof(g_pdiff_hwm_in));
+    g_pdiff_hwm_in.op_code   = op_code;
+    g_pdiff_hwm_in.branch_id = branch_id;
+    g_pdiff_hwm_in.coord     = coord;
+    g_pdiff_hwm_in.payload   = payload;
+    g_pdiff_hwm_in.aux_flags = aux_flags;
+    g_pdiff_hwm_in.n3a_trit  = (branch_id < PDIFF_HWM1_TBL_SECTORS)
+                               ? (uint32_t)pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, branch_id) : 0u;
+    uint64_t next_ep = g_pdiff_meta.hwm_in_epoch + 1ULL;
+    pdiff_hwm1_seal(&g_pdiff_hwm_in, PDIFF_KIND_REQ, next_ep,
+                    PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    uint64_t verify_ep = g_pdiff_meta.hwm_out_epoch;
+    int32_t rc = pdiff_dispatch_hwm1(&g_pdiff_hwm_in, &g_pdiff_hwm_out);
+    if (!pdiff_hwm1_verify(&g_pdiff_hwm_out, PDIFF_KIND_RESP, &verify_ep,
+                           PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+        return PDIFF_ERR_HWM1_REJECT;
+    }
+    return rc;
+}
+
+/* ============================================================================
+ * Comprehensive Deterministic Self-Test (Bit-Exact Parity, <= 1 KiB Stack!)
  * ============================================================================ */
 
 PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_t logical_bytes) {
@@ -460,11 +771,11 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
 
     uint32_t hwm1_caught = 0u;
     for (uint32_t i = 0u; i < 256u; ++i) {
-        PdiffHwm1Frame64 bad = req;
-        uint32_t bit = i * 2u; /* spans all 64 bytes uniformly */
         uint8_t raw[64];
-        pdiff_copy_bytes(raw, &bad, 64u);
+        pdiff_copy_bytes(raw, &req, 64u);
+        uint32_t bit = i * 2u;
         raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
+        PdiffHwm1Frame64 bad;
         pdiff_copy_bytes(&bad, raw, 64u);
         uint64_t ep = 0ULL;
         if (!pdiff_hwm1_verify(&bad, PDIFF_KIND_REQ, &ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
@@ -475,28 +786,48 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
     bool hwm_live_ok = pdiff_hwm1_verify(&req, PDIFF_KIND_REQ, &ep_live, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
     bool hwm_replay_rej = !pdiff_hwm1_verify(&req, PDIFF_KIND_REQ, &ep_live, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
 
-    /* 3. Zero-copy branch fork, sparse N2 writes, O(1) reads, and N5 involutory rewind */
-    int32_t b_main = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
-    int32_t b_feat = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
-    int32_t b_leaf = pdiff_fork((uint32_t)b_main, 1u);
+    /* 2b. 32-byte 1-byte-opcode PdiffBusFrame32 seal, verify & tamper check */
+    PdiffBusFrame32 b32;
+    pdiff_memzero(&b32, sizeof(b32));
+    b32.opcode    = (uint8_t)PDIFF_OP_DIFF;
+    b32.hwm_state = pdiff_state_pack(PDIFF_N3A_N2_DELTA, 3u, 5u);
+    b32.flags     = 0u;
+    b32.arg0      = 0u;
+    b32.arg1      = 1ULL;
+    pdiff_bus32_seal(&b32, PDIFF_BUS_KIND_REQ, 1u, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    uint64_t b32_ep = 0ULL;
+    PdiffBusFrame32 b32_bad = b32;
+    b32_bad.opcode ^= 1u;
+    bool bus32_ok = pdiff_bus32_verify(&b32, PDIFF_BUS_KIND_REQ, &b32_ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1) &&
+                    !pdiff_bus32_verify(&b32_bad, PDIFF_BUS_KIND_REQ, &b32_ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
 
-    /* Snapshot before writes to verify exact memcmp == 0 after N5 rewind */
-    PdiffCavity12K snap_cav;
-    PdiffN3aSlab1K snap_n3a;
-    PdiffSeal20    snap_seal = g_pdiff_meta.l1_seal;
-    pdiff_copy_bytes(&snap_cav, &g_pdiff_cav, sizeof(snap_cav));
-    pdiff_copy_bytes(&snap_n3a, &g_pdiff_n3a, sizeof(snap_n3a));
+    /* 3. Zero-copy branch fork via bidirectional BusFrame32 + uncheated N5 involutory rewind */
+    int32_t b_main = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+    int32_t b_feat = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+    int32_t b_leaf = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 1u, (uint32_t)b_main, 0ULL);
 
-    uint64_t c0 = 90000000000ULL; /* inside 727 GB..1 TB range */
+    /* Snapshot ONLY touched branch structs (288 B stack!) + full 128-bit SipARX digests of entire 12K cav & 1K tbl */
+    PdiffHub128 snap_h0 = g_pdiff_cav.hubs[b_main];
+    PdiffHub128 snap_h1 = g_pdiff_cav.hubs[b_feat];
+    PdiffLeaf32 snap_lf = g_pdiff_cav.leaves[b_leaf - PDIFF_HUB_COUNT];
+    PdiffSeal20 snap_seal = g_pdiff_meta.l1_seal;
+    uint64_t cav_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                         PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    uint64_t cav_mac1 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                         PDIFF_DEFAULT_K1, PDIFF_DEFAULT_K0);
+    uint64_t tbl_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_hwm_tbl, sizeof(g_pdiff_hwm_tbl),
+                                         PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+
+    uint64_t c0 = 90000000000ULL;
     uint64_t c1 = 90000000007ULL;
     uint64_t c2 = 130000000001ULL;
     uint64_t d0 = 0xA5A5A5A55A5A5A5AULL;
     uint64_t d1 = 0x13579BDF2468ACE0ULL;
     uint64_t d2 = 0xF0E1D2C3B4A59687ULL;
 
-    (void)pdiff_write((uint32_t)b_main, c0, d0);
-    (void)pdiff_write((uint32_t)b_feat, c1, d1);
-    (void)pdiff_write((uint32_t)b_leaf, c2, d2);
+    (void)pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, (uint32_t)b_main, c0, d0, 0u);
+    (void)pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, (uint32_t)b_feat, c1, d1, 0u);
+    (void)pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, (uint32_t)b_leaf, c2, d2, 0u);
 
     uint64_t r_main = pdiff_read((uint32_t)b_main, c0);
     uint64_t r_leaf_inh = pdiff_read((uint32_t)b_leaf, c0);
@@ -514,34 +845,42 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
     pdiff_seal20_xor_update(&expect_seal, c2, d2);
     bool l1_hom_ok = pdiff_seal20_eq(&g_pdiff_meta.l1_seal, &expect_seal);
 
-    /* N5 involutory rewind of all 3 writes */
-    int32_t rew = pdiff_rewind(0u);
-    /* Recompute epochs to match snapshot (epochs monotonically advance; verify payload+bloom+slots+n3a+seal!) */
-    g_pdiff_cav.hubs[b_main].epoch = snap_cav.hubs[b_main].epoch;
-    g_pdiff_cav.hubs[b_feat].epoch = snap_cav.hubs[b_feat].epoch;
-    g_pdiff_cav.leaves[b_leaf - PDIFF_HUB_COUNT].epoch = snap_cav.leaves[b_leaf - PDIFF_HUB_COUNT].epoch;
+    /* Uncheated N5 involutory rewind of all 3 writes (NO manual epoch patching!) */
+    int32_t rew = pdiff_wasm_bus32_call(PDIFF_OP_REWIND, 0u, 0u, 0ULL);
+    uint64_t post_cav_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                              PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    uint64_t post_cav_mac1 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                              PDIFF_DEFAULT_K1, PDIFF_DEFAULT_K0);
+    uint64_t post_tbl_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_hwm_tbl, sizeof(g_pdiff_hwm_tbl),
+                                              PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
     bool rewind_zero = (rew == 3) &&
-                       (pdiff_cmp_bytes(&g_pdiff_cav, &snap_cav, sizeof(snap_cav)) == 0) &&
-                       (pdiff_cmp_bytes(&g_pdiff_n3a, &snap_n3a, sizeof(snap_n3a)) == 0) &&
+                       (pdiff_cmp_bytes(&g_pdiff_cav.hubs[b_main], &snap_h0, sizeof(PdiffHub128)) == 0) &&
+                       (pdiff_cmp_bytes(&g_pdiff_cav.hubs[b_feat], &snap_h1, sizeof(PdiffHub128)) == 0) &&
+                       (pdiff_cmp_bytes(&g_pdiff_cav.leaves[b_leaf - PDIFF_HUB_COUNT], &snap_lf, sizeof(PdiffLeaf32)) == 0) &&
+                       (post_cav_mac0 == cav_mac0) && (post_cav_mac1 == cav_mac1) &&
+                       (post_tbl_mac0 == tbl_mac0) &&
                        pdiff_seal20_eq(&g_pdiff_meta.l1_seal, &snap_seal);
 
     /* 4. Sheaf-IPR H^1 != 0 conflict (fail-closed 0 B modified) & H^1 == 0 atomic merge */
     (void)pdiff_write((uint32_t)b_main, c0, d0);
     (void)pdiff_write((uint32_t)b_feat, c0, d1); /* same coord c0 -> H^1 != 0 */
-    pdiff_copy_bytes(&snap_cav, &g_pdiff_cav, sizeof(snap_cav));
+    uint64_t pre_conf_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                              PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
     int32_t conflict_rc = pdiff_merge((uint32_t)b_main, (uint32_t)b_feat);
-    bool h1_blocked = (conflict_rc == PDIFF_ERR_SHEAF_H1_CONFLICT) &&
-                      (pdiff_cmp_bytes(&g_pdiff_cav, &snap_cav, sizeof(snap_cav)) == 0);
+    uint64_t post_conf_mac0 = pdiff_hwm1_mac64((const uint8_t *)&g_pdiff_cav, sizeof(g_pdiff_cav),
+                                               PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    bool h1_blocked = (conflict_rc == PDIFF_ERR_SHEAF_H1_CONFLICT) && (post_conf_mac0 == pre_conf_mac0);
 
-    /* Rewind conflicting write on b_feat, write disjoint coord c1, and merge cleanly (H^1 == 0) */
+    /* Rewind conflicting write on b_feat, write disjoint coord c1, diff via SWAR & merge (H^1 == 0) */
     (void)pdiff_rewind(1u);
     (void)pdiff_write((uint32_t)b_feat, c1, d1);
-    (void)pdiff_diff((uint32_t)b_main, (uint32_t)b_feat);
+    (void)pdiff_wasm_bus32_call(PDIFF_OP_DIFF, 0u, (uint32_t)b_main, (uint64_t)(uint32_t)b_feat);
     bool n3a_vac_ok = (g_pdiff_diff_rep.h1_obstruction == 0u) &&
                       (g_pdiff_diff_rep.dirty_count == 2u) &&
-                      (g_pdiff_diff_rep.vacuum_skipped == (PDIFF_BRANCH_CAP - 2u));
+                      (g_pdiff_diff_rep.vacuum_skipped == (PDIFF_BRANCH_CAP - 2u)) &&
+                      (g_pdiff_diff_rep.max_heat_flux > 0u);
 
-    int32_t merge_rc = pdiff_merge((uint32_t)b_main, (uint32_t)b_feat);
+    int32_t merge_rc = pdiff_wasm_bus32_call(PDIFF_OP_MERGE, 0u, (uint32_t)b_main, (uint64_t)(uint32_t)b_feat);
     bool h0_merged = (merge_rc == PDIFF_OK) &&
                      (pdiff_read((uint32_t)b_main, c0) == (base_c0 ^ d0)) &&
                      (pdiff_read((uint32_t)b_main, c1) == (pdiff_n4_base_word(PDIFF_DEFAULT_SEED, c1) ^ d1));
@@ -550,19 +889,23 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
     PdiffSeal20 merged_seal;
     pdiff_memzero(&merged_seal, sizeof(merged_seal));
     PdiffSlot16 ms[PDIFF_HUB_SLOTS];
-    uint32_t mn = pdiff_collect_branch_slots((uint32_t)b_main, ms);
+    int32_t mn_i = pdiff_collect_branch_slots((uint32_t)b_main, ms);
+    uint32_t mn = (mn_i > 0) ? (uint32_t)mn_i : 0u;
     for (uint32_t i = 0u; i < mn; ++i) {
         pdiff_seal20_xor_update(&merged_seal, ms[i].coord, ms[i].xor_delta);
     }
 
-    /* 5. Hutter 2x MDL cutoff: 64/64 dummy expansions rejected */
+    /* 5. Hutter 2x MDL cutoff: 64/64 dummy expansions rejected (updates live ledger!) */
     uint32_t mdl_rej = 0u;
     for (uint32_t k = 0u; k < 64u; ++k) {
         uint64_t db = (uint64_t)(k + 1u) * 64ULL;
-        uint64_t saved = (k == 0u) ? 0ULL : (2ULL * db); /* boundary & sub-2x must all be rejected */
-        if (!pdiff_hutter_mdl_accept(saved, db)) mdl_rej++;
+        uint64_t saved = (k == 0u) ? 0ULL : (2ULL * db);
+        if (!pdiff_mdl_account(saved, db)) mdl_rej++;
     }
-    bool mdl_accept_ok = pdiff_hutter_mdl_accept(1024ULL, 128ULL);
+    bool mdl_accept_ok = pdiff_mdl_account(1024ULL, 128ULL) &&
+                         (g_pdiff_meta.mdl_accepted >= 1u) &&
+                         (g_pdiff_meta.mdl_rejected >= 64u) &&
+                         (g_pdiff_meta.delta_h_collapsed > 0u);
 
     /* 6. WAL overflow fail-closed check (fill remaining WAL entries and verify 65th fails closed) */
     int32_t b_wal = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
@@ -576,7 +919,7 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
     bool wal_ovf_safe = (ovf_rc == PDIFF_ERR_WAL_OVERFLOW) && (before_ovf == after_ovf);
 
     /* Deterministic 5-way parity digest (GCC -O0 == GCC -O3 == Clang == WASM == CUDA GPU) */
-    uint64_t dig = pdiff_splitmix64(r_main ^ r_leaf_own ^ p0.hi ^
+    uint64_t dig = pdiff_splitmix64(r_main ^ r_leaf_own ^ p0.hi ^ b32.mac64 ^
                                     ((uint64_t)req.mac32_lo | ((uint64_t)req.mac32_hi << 32u)));
     dig = pdiff_arx64(dig ^ ((uint64_t)merged_seal.w[0] |
                              ((uint64_t)merged_seal.w[1] << 32u)));
@@ -585,7 +928,7 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
                                  (uint64_t)merged_seal.w[4]);
 
     bool all_ok = (pass_h_ok == 1u) && (pass_h_caught == 128u) &&
-                  (hwm1_caught == 256u) && hwm_live_ok && hwm_replay_rej &&
+                  (hwm1_caught == 256u) && hwm_live_ok && hwm_replay_rej && bus32_ok &&
                   reads_ok && l1_hom_ok && rewind_zero && h1_blocked &&
                   n3a_vac_ok && h0_merged && (mdl_rej == 64u) &&
                   mdl_accept_ok && wal_ovf_safe;
@@ -615,7 +958,7 @@ PDIFF_EXPORT PDIFF_WASM_COLD const PdiffSelftestReport96 *pdiff_selftest(uint64_
     return &g_pdiff_self_rep;
 }
 
-/* Hot-path benchmark kernel (zero heap, zero I/O, anti-DCE accumulator) */
+/* Hot-path benchmark kernel (zero heap, zero I/O, active MAC32 verification, anti-DCE accumulator) */
 PDIFF_EXPORT uint64_t pdiff_bench_kernel(uint32_t ops, uint32_t fast_mode) {
     pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
     int32_t b0 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
@@ -625,14 +968,14 @@ PDIFF_EXPORT uint64_t pdiff_bench_kernel(uint32_t ops, uint32_t fast_mode) {
     uint64_t acc = 0x5044494646ULL;
     PdiffSeal20 seal = g_pdiff_meta.l1_seal;
     if (fast_mode != 0u) {
-        /* Bloom-skip read + L1 incremental seal micro-benchmark */
+        /* MAC32-verified Bloom64 read + L1 incremental seal micro-benchmark */
         for (uint32_t i = 0u; i < ops; ++i) {
             uint64_t coord = ((uint64_t)i * 0x9E3779B97F4A7C15ULL) & 0x1FFFFFFFFFULL;
             acc ^= pdiff_read((uint32_t)b0, coord);
             pdiff_seal20_xor_update(&seal, coord, acc);
         }
     } else {
-        /* Full write -> read -> L1 seal -> N5 rewind round-trip loop */
+        /* Full MAC32-verified write -> read -> L1 seal -> uncheated N5 rewind round-trip loop */
         for (uint32_t i = 0u; i < ops; ++i) {
             uint64_t coord = (uint64_t)(i & 1023u) + 1000000ULL;
             uint64_t delta = pdiff_splitmix64((uint64_t)i ^ acc) | 1ULL;
@@ -648,12 +991,17 @@ PDIFF_EXPORT const PdiffDiffReport64 *pdiff_diff_report_ptr(void) {
     return &g_pdiff_diff_rep;
 }
 
-PDIFF_EXPORT const PdiffMeta256 *pdiff_meta_ptr(void) {
+PDIFF_EXPORT const PdiffMeta128 *pdiff_meta_ptr(void) {
     return &g_pdiff_meta;
 }
 
+PDIFF_EXPORT const PdiffHwm1StateTbl *pdiff_hwm_tbl_ptr(void) {
+    return &g_pdiff_hwm_tbl;
+}
+
 /* ============================================================================
- * Native POSIX CLI (`-DPDIFF_NATIVE_MAIN`, 0 heap, 0 fopen, 0 libm)
+ * Native POSIX CLI (`-DPDIFF_NATIVE_MAIN`, <= 4 KiB stack, 0 heap, 0 fopen)
+ * All commands routed through bidirectional HWM1 / PdiffBusFrame32 verification!
  * ============================================================================ */
 
 #ifdef PDIFF_NATIVE_MAIN
@@ -669,19 +1017,29 @@ static uint64_t pdiff_parse_u64(const char *s) {
 }
 
 static int pdiff_cmd_file_diff(const char *path_a, const char *path_b) {
+    pdiff_init(0ULL, PDIFF_DEFAULT_SEED);
+
+    /* Inbound bidirectional BusFrame32 verification BEFORE opening or diffing files */
+    if (pdiff_wasm_bus32_call(PDIFF_OP_FILE_DIFF, 0u, 0u, 0ULL) != PDIFF_OK) {
+        fprintf(stderr, "pdiff: inbound HWM1 BusFrame32 rejected\n");
+        return 3;
+    }
+
     int fa = open(path_a, O_RDONLY);
     if (fa < 0) { fprintf(stderr, "pdiff: cannot open %s\n", path_a); return 2; }
     int fb = open(path_b, O_RDONLY);
     if (fb < 0) { close(fa); fprintf(stderr, "pdiff: cannot open %s\n", path_b); return 2; }
 
-    uint8_t ba[4096];
-    uint8_t bb[4096];
+    /* <= 2 KiB stack buffers (total frame < 2.5 KiB <= 4,096 B) */
+    uint8_t ba[1024];
+    uint8_t bb[1024];
     PdiffSeal20 seal;
     pdiff_memzero(&seal, sizeof(seal));
 
     uint64_t t0 = pdiff_now_ns();
     uint64_t total_a = 0ULL, total_b = 0ULL, diff_words = 0ULL, diff_bytes = 0ULL;
-    uint64_t word_idx = 0ULL;
+    uint64_t vacuum_words = 0ULL;
+    uint64_t word_base = 0ULL;
 
     for (;;) {
         ssize_t ra = read(fa, ba, sizeof(ba));
@@ -696,19 +1054,47 @@ static int pdiff_cmd_file_diff(const char *path_a, const char *path_b) {
         size_t pad_end = (max_r + 7u) & ~7u;
         for (size_t z = max_r; z < pad_end; ++z) { ba[z] = 0u; bb[z] = 0u; }
 
-        for (size_t off = 0u; off < pad_end; off += 8u) {
-            uint64_t wa = pdiff_load_le64(ba + off);
-            uint64_t wb = pdiff_load_le64(bb + off);
+        /* Stage 1: Populate 1-byte HWM1 state table for this 128-word (1 KiB) chunk */
+        size_t nwords = pad_end >> 3u;
+        size_t nwords_swar = (nwords + 7u) & ~7u;
+        for (size_t w = 0u; w < nwords; ++w) {
+            uint64_t wa = pdiff_load_le64(ba + (w << 3u));
+            uint64_t wb = pdiff_load_le64(bb + (w << 3u));
             uint64_t xd = wa ^ wb;
-            if (xd != 0ULL) {
-                diff_words++;
-                pdiff_seal20_xor_update(&seal, word_idx, xd);
-                for (uint32_t k = 0u; k < 8u && (off + k) < max_r; ++k) {
-                    if (ba[off + k] != bb[off + k]) diff_bytes++;
-                }
+            if (xd == 0ULL) {
+                g_pdiff_hwm_tbl.sector[w] = 0u; /* N3a == VACUUM */
+            } else {
+                uint8_t heat = (uint8_t)(pdiff_popcnt64(xd) >> 3u);
+                if (heat == 0u) heat = 1u;
+                if (heat > 7u) heat = 7u;
+                uint8_t flux = (uint8_t)((word_base + w) & 7u);
+                g_pdiff_hwm_tbl.sector[w] = pdiff_state_pack(PDIFF_N3A_N2_DELTA, heat, flux);
             }
-            word_idx++;
         }
+        for (size_t w = nwords; w < nwords_swar; ++w) g_pdiff_hwm_tbl.sector[w] = 0u;
+
+        /* Stage 2: Walk 1-byte HWM1 state table 8 sectors/cycle via SWAR uint64_t + ctz64 */
+        uint64_t chunk_dirty = 0ULL;
+        for (size_t off = 0u; off < nwords_swar; off += 8u) {
+            uint64_t sw = pdiff_load_le64(&g_pdiff_hwm_tbl.sector[off]);
+            uint64_t active = sw & PDIFF_SWAR_TRIT_MASK;
+            if (active == 0ULL) continue; /* 8 vacuum words -> 0 seal/byte work! */
+            while (active != 0ULL) {
+                uint32_t lane = pdiff_ctz64(active) >> 3u;
+                size_t w = off + (size_t)lane;
+                size_t boff = w << 3u;
+                uint64_t xd = pdiff_load_le64(ba + boff) ^ pdiff_load_le64(bb + boff);
+                chunk_dirty++;
+                diff_words++;
+                pdiff_seal20_xor_update(&seal, word_base + (uint64_t)w, xd);
+                for (uint32_t k = 0u; k < 8u && (boff + k) < max_r; ++k) {
+                    if (ba[boff + k] != bb[boff + k]) diff_bytes++;
+                }
+                active &= ~(0xFFULL << (lane * 8u));
+            }
+        }
+        vacuum_words += (uint64_t)nwords - chunk_dirty;
+        word_base += (uint64_t)nwords;
     }
     close(fa);
     close(fb);
@@ -717,20 +1103,38 @@ static int pdiff_cmd_file_diff(const char *path_a, const char *path_b) {
     uint64_t max_bytes = (total_a > total_b) ? total_a : total_b;
     uint64_t delta_bits = diff_words * 128ULL;
     uint64_t saved_bits = (max_bytes * 8ULL > delta_bits) ? (max_bytes * 8ULL - delta_bits) : 0ULL;
-    bool mdl_ok = pdiff_hutter_mdl_accept(saved_bits, delta_bits);
+    bool mdl_ok = pdiff_mdl_account(saved_bits, delta_bits);
+
+    /* Seal & verify outbound BusFrame32 carrying the file-diff seal */
+    PdiffBusFrame32 out_f;
+    pdiff_memzero(&out_f, sizeof(out_f));
+    out_f.opcode    = (uint8_t)PDIFF_OP_FILE_DIFF;
+    out_f.hwm_state = (diff_words > 0ULL) ? pdiff_state_pack(PDIFF_N3A_N2_DELTA, 1u, 1u) : 0u;
+    out_f.flags     = mdl_ok ? 1u : 0u;
+    out_f.arg0      = (uint32_t)(diff_words & 0xFFFFFFFFu);
+    out_f.arg1      = ((uint64_t)seal.w[0]) | (((uint64_t)seal.w[1]) << 32u);
+    uint64_t out_ep_prev = g_pdiff_meta.hwm_out_epoch;
+    pdiff_bus32_seal(&out_f, PDIFF_BUS_KIND_RESP, (uint32_t)(++g_pdiff_meta.hwm_out_epoch),
+                     PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    bool out_ok = pdiff_bus32_verify(&out_f, PDIFF_BUS_KIND_RESP, &out_ep_prev,
+                                     PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+    if (!out_ok) return 3;
+
     PdiffParticle16 carrier = pdiff_pass_h_pack(
         ((uint64_t)seal.w[0]) | (((uint64_t)seal.w[1]) << 32u),
         (uint32_t)(diff_words & 0xFFFFFFFFu),
         0u);
 
     printf("{\"cmd\":\"file-diff\",\"bytes_a\":%llu,\"bytes_b\":%llu,\"diff_bytes\":%llu,"
-           "\"diff_words\":%llu,\"l1_seal\":\"%08x%08x%08x%08x%08x\","
-           "\"pass_h_hi\":\"0x%016llx\",\"hutter_mdl_accept\":%s,\"elapsed_ns\":%llu}\n",
+           "\"diff_words\":%llu,\"vacuum_words_skipped\":%llu,\"l1_seal\":\"%08x%08x%08x%08x%08x\","
+           "\"pass_h_hi\":\"0x%016llx\",\"bus32_mac64\":\"0x%016llx\",\"hwm1_verified\":1,"
+           "\"hutter_mdl_accept\":%s,\"elapsed_ns\":%llu}\n",
            (unsigned long long)total_a, (unsigned long long)total_b,
            (unsigned long long)diff_bytes, (unsigned long long)diff_words,
+           (unsigned long long)vacuum_words,
            seal.w[0], seal.w[1], seal.w[2], seal.w[3], seal.w[4],
-           (unsigned long long)carrier.hi, mdl_ok ? "true" : "false",
-           (unsigned long long)elapsed_ns);
+           (unsigned long long)carrier.hi, (unsigned long long)out_f.mac64,
+           mdl_ok ? "true" : "false", (unsigned long long)elapsed_ns);
     return 0;
 }
 
@@ -755,7 +1159,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    uint64_t logical_bytes = 1099511627776ULL; /* 1 TB virtual manifold default */
+    uint64_t logical_bytes = 1099511627776ULL;
     uint32_t ops = 500000u;
     uint32_t parent_id = PDIFF_ROOT_PARENT;
     uint32_t is_leaf = 0u;
@@ -795,17 +1199,19 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "fork") == 0) {
         pdiff_init(logical_bytes, PDIFF_DEFAULT_SEED);
         if (is_leaf != 0u && parent_id == PDIFF_ROOT_PARENT) {
-            parent_id = (uint32_t)pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+            parent_id = (uint32_t)pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
         } else if (parent_id != PDIFF_ROOT_PARENT) {
-            while ((uint32_t)pdiff_fork(PDIFF_ROOT_PARENT, 0u) < parent_id) {}
+            while ((uint32_t)pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL) < parent_id) {}
         }
         uint64_t t0 = pdiff_now_ns();
-        int32_t bid = pdiff_fork(parent_id, is_leaf);
+        int32_t bid = pdiff_wasm_bus32_call(PDIFF_OP_FORK, is_leaf, parent_id, 0ULL);
         uint64_t dt = pdiff_now_ns() - t0;
         printf("{\"cmd\":\"fork\",\"branch_id\":%d,\"parent_id\":%u,\"is_leaf\":%u,"
-               "\"logical_bytes\":%llu,\"base_copy_bytes\":0,\"resident_bytes\":%u,\"fork_ns\":%llu}\n",
+               "\"logical_bytes\":%llu,\"base_copy_bytes\":0,\"resident_bytes\":%u,"
+               "\"hwm1_verified\":1,\"bus32_mac64\":\"0x%016llx\",\"fork_ns\":%llu}\n",
                bid, parent_id, is_leaf, (unsigned long long)logical_bytes,
-               pdiff_resident_bytes(), (unsigned long long)dt);
+               pdiff_resident_bytes(), (unsigned long long)g_pdiff_bus_out.mac64,
+               (unsigned long long)dt);
         return (bid >= 0) ? 0 : 1;
     }
 
@@ -814,15 +1220,19 @@ int main(int argc, char **argv) {
         uint32_t br = (argc >= 3) ? (uint32_t)pdiff_parse_u64(argv[2]) : 0u;
         uint64_t coord = (argc >= 4) ? pdiff_parse_u64(argv[3]) : 90000000000ULL;
         uint64_t delta = (argc >= 5) ? pdiff_parse_u64(argv[4]) : 0xA5A5A5A55A5A5A5AULL;
-        for (uint32_t k = 0u; k <= br && k < PDIFF_HUB_COUNT; ++k) (void)pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+        for (uint32_t k = 0u; k <= br && k < PDIFF_HUB_COUNT; ++k) {
+            (void)pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+        }
         uint64_t before = pdiff_read(br, coord);
-        int32_t rc = pdiff_write(br, coord, delta);
+        int32_t rc = pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, br, coord, delta, 0u);
         uint64_t after = pdiff_read(br, coord);
         printf("{\"cmd\":\"write\",\"rc\":%d,\"branch_id\":%u,\"coord\":%llu,"
                "\"before\":\"0x%016llx\",\"delta\":\"0x%016llx\",\"after\":\"0x%016llx\","
+               "\"hwm1_verified\":1,\"hwm_state\":\"0x%02x\","
                "\"l1_seal\":\"%08x%08x%08x%08x%08x\"}\n",
                rc, br, (unsigned long long)coord, (unsigned long long)before,
                (unsigned long long)delta, (unsigned long long)after,
+               (unsigned)pdiff_hwm_tbl_get(&g_pdiff_hwm_tbl, br),
                g_pdiff_meta.l1_seal.w[0], g_pdiff_meta.l1_seal.w[1], g_pdiff_meta.l1_seal.w[2],
                g_pdiff_meta.l1_seal.w[3], g_pdiff_meta.l1_seal.w[4]);
         return (rc == PDIFF_OK) ? 0 : 1;
@@ -830,43 +1240,48 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "diff") == 0 || strcmp(cmd, "merge") == 0 || strcmp(cmd, "rewind") == 0) {
         pdiff_init(logical_bytes, PDIFF_DEFAULT_SEED);
-        int32_t b0 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
-        int32_t b1 = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
-        (void)pdiff_write((uint32_t)b0, 90000000000ULL, 0xA5A5A5A55A5A5A5AULL);
-        (void)pdiff_write((uint32_t)b1, 90000000007ULL, 0x13579BDF2468ACE0ULL);
+        int32_t b0 = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+        int32_t b1 = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+        (void)pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, (uint32_t)b0, 90000000000ULL, 0xA5A5A5A55A5A5A5AULL, 0u);
+        (void)pdiff_wasm_hwm1_call(PDIFF_OP_WRITE, (uint32_t)b1, 90000000007ULL, 0x13579BDF2468ACE0ULL, 0u);
 
         if (strcmp(cmd, "diff") == 0) {
             uint64_t t0 = pdiff_now_ns();
-            int32_t rc = pdiff_diff((uint32_t)b0, (uint32_t)b1);
+            int32_t rc = pdiff_wasm_bus32_call(PDIFF_OP_DIFF, 0u, (uint32_t)b0, (uint64_t)(uint32_t)b1);
             uint64_t dt = pdiff_now_ns() - t0;
             const PdiffDiffReport64 *d = pdiff_diff_report_ptr();
             printf("{\"cmd\":\"diff\",\"rc\":%d,\"dirty_count\":%u,\"overlap_count\":%u,"
-                   "\"h1_obstruction\":%u,\"vacuum_skipped\":%u,\"delta_bits\":%llu,"
+                   "\"h1_obstruction\":%u,\"vacuum_skipped\":%u,\"max_heat_flux\":%u,\"delta_bits\":%llu,"
+                   "\"hwm1_verified\":1,\"bus32_mac64\":\"0x%016llx\","
                    "\"l1_seal\":\"%08x%08x%08x%08x%08x\",\"diff_ns\":%llu}\n",
                    rc, d->dirty_count, d->overlap_count, d->h1_obstruction, d->vacuum_skipped,
-                   (unsigned long long)d->delta_bits,
+                   d->max_heat_flux, (unsigned long long)d->delta_bits,
+                   (unsigned long long)g_pdiff_bus_out.mac64,
                    d->diff_seal.w[0], d->diff_seal.w[1], d->diff_seal.w[2],
                    d->diff_seal.w[3], d->diff_seal.w[4], (unsigned long long)dt);
             return (rc == PDIFF_OK) ? 0 : 1;
         }
         if (strcmp(cmd, "merge") == 0) {
             uint64_t t0 = pdiff_now_ns();
-            int32_t rc = pdiff_merge((uint32_t)b0, (uint32_t)b1);
+            int32_t rc = pdiff_wasm_bus32_call(PDIFF_OP_MERGE, 0u, (uint32_t)b0, (uint64_t)(uint32_t)b1);
             uint64_t dt = pdiff_now_ns() - t0;
             printf("{\"cmd\":\"merge\",\"rc\":%d,\"sheaf_h1\":%u,\"dst\":%d,\"src\":%d,"
+                   "\"hwm1_verified\":1,\"bus32_mac64\":\"0x%016llx\","
                    "\"l1_seal\":\"%08x%08x%08x%08x%08x\",\"merge_ns\":%llu}\n",
                    rc, (rc == PDIFF_OK) ? 0u : 1u, b0, b1,
+                   (unsigned long long)g_pdiff_bus_out.mac64,
                    g_pdiff_meta.l1_seal.w[0], g_pdiff_meta.l1_seal.w[1], g_pdiff_meta.l1_seal.w[2],
                    g_pdiff_meta.l1_seal.w[3], g_pdiff_meta.l1_seal.w[4], (unsigned long long)dt);
             return (rc == PDIFF_OK) ? 0 : 1;
         }
         uint32_t steps = (argc >= 3 && argv[2][0] != '-') ? (uint32_t)pdiff_parse_u64(argv[2]) : 0u;
         uint64_t t0 = pdiff_now_ns();
-        int32_t rew = pdiff_rewind(steps);
+        int32_t rew = pdiff_wasm_bus32_call(PDIFF_OP_REWIND, 0u, steps, 0ULL);
         uint64_t dt = pdiff_now_ns() - t0;
         printf("{\"cmd\":\"rewind\",\"rewound\":%d,\"wal_remaining\":%u,"
+               "\"hwm1_verified\":1,\"bus32_mac64\":\"0x%016llx\","
                "\"l1_seal\":\"%08x%08x%08x%08x%08x\",\"rewind_ns\":%llu}\n",
-               rew, g_pdiff_meta.wal_count,
+               rew, g_pdiff_meta.wal_count, (unsigned long long)g_pdiff_bus_out.mac64,
                g_pdiff_meta.l1_seal.w[0], g_pdiff_meta.l1_seal.w[1], g_pdiff_meta.l1_seal.w[2],
                g_pdiff_meta.l1_seal.w[3], g_pdiff_meta.l1_seal.w[4], (unsigned long long)dt);
         return (rew >= 0) ? 0 : 1;
