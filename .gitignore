@@ -1,0 +1,7 @@
+bin/pdiff
+bin/pdiff_gpu_sm86
+*.o
+*.tmp
+*.cubin
+__pycache__/
+.DS_Store

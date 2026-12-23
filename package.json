@@ -1,0 +1,33 @@
+{
+  "name": "@libdense/pdiff",
+  "version": "1.0.0",
+  "description": "Pure-Softspace zero-copy reversible branching, O(dirty) diffing, and Sheaf-IPR (H^1 == 0) atomic merging in freestanding C11, 0-import WASM, and portable CUDA.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "pdiff": "./bin/pdiff.mjs"
+  },
+  "files": [
+    "include/pdiff_abi.h",
+    "src/pdiff_core.c",
+    "wasm/pdiff.wasm",
+    "bin/pdiff.mjs",
+    "cuda/pdiff_gpu_sm86.cu",
+    "lean/PdiffProofs.lean",
+    "Makefile",
+    "install.sh",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node bin/pdiff.mjs verify --wasm --json && node bin/pdiff.mjs merge --wasm --json",
+    "bench": "node bin/pdiff.mjs bench --ops 500000 --wasm --json && node bin/pdiff.mjs bench-fast --ops 500000 --wasm --json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/libdense/pdiff.git"
+  }
+}
