@@ -275,15 +275,26 @@ PDIFF_EXPORT void pdiff_init(uint64_t logical_bytes, uint64_t seed) {
 
 /* Zero-copy branch fork (O(1) via free-bitmap ctz64 -> Rule S7 confined, 0 B base copy) */
 PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_fork(uint32_t parent_id, uint32_t is_leaf) {
+    if (parent_id != PDIFF_ROOT_PARENT) {
+        if (parent_id >= PDIFF_HUB_COUNT || !pdiff_branch_is_allocated(parent_id)) {
+            return PDIFF_ERR_INVALID_BRANCH;
+        }
+        uint8_t ptrit = pdiff_n3a_get(&g_pdiff_hwm_tbl, parent_id);
+        if (ptrit == PDIFF_N3A_QUARANTINED || ptrit == PDIFF_N3A_SHEAF_LOCKED) {
+            return PDIFF_ERR_QUARANTINED;
+        }
+        const PdiffHub128 *ph = &g_pdiff_cav.hubs[parent_id];
+        if (ph->mac32 != pdiff_hub_compute_mac32(ph)) {
+            pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, parent_id,
+                              pdiff_state_pack(PDIFF_N3A_QUARANTINED, 7u, 7u));
+            return PDIFF_ERR_MAC_TAMPER;
+        }
+    }
     if (is_leaf == 0u) {
         uint32_t free_mask = ~g_pdiff_meta.hub_alloc_mask;
         if (free_mask == 0u) return PDIFF_ERR_CAVITY_FULL;
         uint32_t id = pdiff_ctz64((uint64_t)free_mask);
         if (id >= PDIFF_HUB_COUNT) return PDIFF_ERR_CAVITY_FULL;
-        if (parent_id != PDIFF_ROOT_PARENT &&
-            (parent_id >= PDIFF_HUB_COUNT || !pdiff_branch_is_allocated(parent_id))) {
-            return PDIFF_ERR_INVALID_BRANCH;
-        }
         g_pdiff_meta.hub_alloc_mask |= (1u << id);
         PdiffHub128 *h = &g_pdiff_cav.hubs[id];
         pdiff_memzero(h, sizeof(*h));
@@ -296,7 +307,7 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_fork(uint32_t parent_id, uint32_t is_
         return (int32_t)id;
     }
 
-    if (parent_id >= PDIFF_HUB_COUNT || !pdiff_branch_is_allocated(parent_id)) {
+    if (parent_id == PDIFF_ROOT_PARENT) {
         return PDIFF_ERR_INVALID_BRANCH;
     }
     for (uint32_t w = 0u; w < 4u; ++w) {
@@ -541,6 +552,12 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_merge(uint32_t dst_branch, uint32_t s
         !pdiff_branch_is_allocated(src_branch) || dst_branch == src_branch) {
         return PDIFF_ERR_INVALID_BRANCH;
     }
+    uint8_t dtrit = pdiff_n3a_get(&g_pdiff_hwm_tbl, dst_branch);
+    uint8_t strit = pdiff_n3a_get(&g_pdiff_hwm_tbl, src_branch);
+    if (dtrit == PDIFF_N3A_QUARANTINED || dtrit == PDIFF_N3A_SHEAF_LOCKED ||
+        strit == PDIFF_N3A_QUARANTINED || strit == PDIFF_N3A_SHEAF_LOCKED) {
+        return PDIFF_ERR_QUARANTINED;
+    }
 
     PdiffSlot16 sd[PDIFF_HUB_SLOTS], ss[PDIFF_HUB_SLOTS];
     int32_t nd_i = pdiff_collect_branch_slots(dst_branch, sd);
@@ -565,7 +582,8 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_merge(uint32_t dst_branch, uint32_t s
     /* Phase 2: Disjoint support (H^1 == 0) -> atomic apply with N5 WAL rollback guard */
     uint32_t wal_mark = g_pdiff_meta.wal_count;
     for (uint32_t j = 0u; j < ns; ++j) {
-        int rc = pdiff_write(dst_branch, ss[j].coord, ss[j].xor_delta);
+        uint64_t merged_delta = pdiff_glean_sheaf_merge_slot(0ULL, ss[j].xor_delta, 0u);
+        int rc = pdiff_write(dst_branch, ss[j].coord, merged_delta);
         if (rc != PDIFF_OK) {
             uint32_t added = g_pdiff_meta.wal_count - wal_mark;
             if (added > 0u) (void)pdiff_rewind(added);
@@ -584,12 +602,13 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_merge(uint32_t dst_branch, uint32_t s
 PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_hwm1(const PdiffHwm1Frame64 *in_req,
                                                          PdiffHwm1Frame64 *out_resp) {
     if (!in_req || !out_resp) return PDIFF_ERR_HWM1_REJECT;
+    pdiff_memzero(out_resp, sizeof(*out_resp));
+    if (g_pdiff_meta.hwm_out_epoch == 0xFFFFFFFFFFFFFFFFULL) return PDIFF_ERR_HWM1_REJECT;
     if (!pdiff_hwm1_verify(in_req, PDIFF_KIND_REQ, &g_pdiff_meta.hwm_in_epoch,
                            PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
         return PDIFF_ERR_HWM1_REJECT;
     }
 
-    pdiff_memzero(out_resp, sizeof(*out_resp));
     int32_t rc = PDIFF_OK;
     uint64_t out_payload = 0ULL;
     uint32_t target_br = in_req->branch_id;
@@ -642,12 +661,13 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_hwm1(const PdiffHwm1Frame64 
 PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_bus32(const PdiffBusFrame32 *in_req,
                                                           PdiffBusFrame32 *out_resp) {
     if (!in_req || !out_resp) return PDIFF_ERR_HWM1_REJECT;
+    pdiff_memzero(out_resp, sizeof(*out_resp));
+    if (g_pdiff_meta.hwm_out_epoch >= 0xFFFFFFFFULL) return PDIFF_ERR_HWM1_REJECT;
     if (!pdiff_bus32_verify(in_req, PDIFF_BUS_KIND_REQ, &g_pdiff_meta.hwm_in_epoch,
                             PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
         return PDIFF_ERR_HWM1_REJECT;
     }
 
-    pdiff_memzero(out_resp, sizeof(*out_resp));
     int32_t rc = PDIFF_OK;
     uint32_t out_arg0 = 0u;
     uint64_t out_arg1 = 0ULL;
@@ -722,6 +742,11 @@ PDIFF_EXPORT const PdiffBusFrame32 *pdiff_bus_out_ptr(void) { return &g_pdiff_bu
 
 PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_wasm_bus32_call(uint32_t opcode, uint32_t flags,
                                                            uint32_t arg0, uint64_t arg1) {
+    if (g_pdiff_meta.hwm_in_epoch >= 0xFFFFFFFFULL ||
+        g_pdiff_meta.hwm_out_epoch >= 0xFFFFFFFFULL) {
+        pdiff_memzero(&g_pdiff_bus_out, sizeof(g_pdiff_bus_out));
+        return PDIFF_ERR_HWM1_REJECT;
+    }
     pdiff_memzero(&g_pdiff_bus_in, sizeof(g_pdiff_bus_in));
     g_pdiff_bus_in.opcode    = (uint8_t)(opcode & 0xFFu);
     g_pdiff_bus_in.hwm_state = (arg0 < PDIFF_HWM1_TBL_SECTORS)
@@ -744,6 +769,11 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_wasm_bus32_call(uint32_t opcode, uint
 PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_wasm_hwm1_call(uint32_t op_code, uint32_t branch_id,
                                                           uint64_t coord, uint64_t payload,
                                                           uint32_t aux_flags) {
+    if (g_pdiff_meta.hwm_in_epoch == 0xFFFFFFFFFFFFFFFFULL ||
+        g_pdiff_meta.hwm_out_epoch == 0xFFFFFFFFFFFFFFFFULL) {
+        pdiff_memzero(&g_pdiff_hwm_out, sizeof(g_pdiff_hwm_out));
+        return PDIFF_ERR_HWM1_REJECT;
+    }
     pdiff_memzero(&g_pdiff_hwm_in, sizeof(g_pdiff_hwm_in));
     g_pdiff_hwm_in.op_code   = op_code;
     g_pdiff_hwm_in.branch_id = branch_id;
@@ -1069,15 +1099,25 @@ static int pdiff_cmd_file_diff(const char *path_a, const char *path_b) {
     uint64_t word_base = 0ULL;
 
     for (;;) {
-        ssize_t ra = read(fa, ba, sizeof(ba));
-        ssize_t rb = read(fb, bb, sizeof(bb));
-        if (ra < 0 || rb < 0) { close(fa); close(fb); return 2; }
-        if (ra == 0 && rb == 0) break;
-        total_a += (uint64_t)ra;
-        total_b += (uint64_t)rb;
-        size_t max_r = (size_t)((ra > rb) ? ra : rb);
-        for (size_t z = (size_t)ra; z < max_r; ++z) ba[z] = 0u;
-        for (size_t z = (size_t)rb; z < max_r; ++z) bb[z] = 0u;
+        size_t ra_tot = 0u, rb_tot = 0u;
+        while (ra_tot < sizeof(ba)) {
+            ssize_t r = read(fa, ba + ra_tot, sizeof(ba) - ra_tot);
+            if (r < 0) { close(fa); close(fb); return 2; }
+            if (r == 0) break;
+            ra_tot += (size_t)r;
+        }
+        while (rb_tot < sizeof(bb)) {
+            ssize_t r = read(fb, bb + rb_tot, sizeof(bb) - rb_tot);
+            if (r < 0) { close(fa); close(fb); return 2; }
+            if (r == 0) break;
+            rb_tot += (size_t)r;
+        }
+        if (ra_tot == 0u && rb_tot == 0u) break;
+        total_a += (uint64_t)ra_tot;
+        total_b += (uint64_t)rb_tot;
+        size_t max_r = (ra_tot > rb_tot) ? ra_tot : rb_tot;
+        for (size_t z = ra_tot; z < max_r; ++z) ba[z] = 0u;
+        for (size_t z = rb_tot; z < max_r; ++z) bb[z] = 0u;
         size_t pad_end = (max_r + 7u) & ~7u;
         for (size_t z = max_r; z < pad_end; ++z) { ba[z] = 0u; bb[z] = 0u; }
 
@@ -1128,8 +1168,11 @@ static int pdiff_cmd_file_diff(const char *path_a, const char *path_b) {
     uint64_t elapsed_ns = pdiff_now_ns() - t0;
 
     uint64_t max_bytes = (total_a > total_b) ? total_a : total_b;
-    uint64_t delta_bits = diff_words * 128ULL;
-    uint64_t saved_bits = (max_bytes * 8ULL > delta_bits) ? (max_bytes * 8ULL - delta_bits) : 0ULL;
+    uint64_t total_bits = (max_bytes < (0xFFFFFFFFFFFFFFFFULL >> 3u))
+                          ? (max_bytes << 3u) : 0xFFFFFFFFFFFFFFF8ULL;
+    uint64_t delta_bits = (diff_words < (0xFFFFFFFFFFFFFFFFULL >> 7u))
+                          ? (diff_words << 7u) : 0xFFFFFFFFFFFFFF80ULL;
+    uint64_t saved_bits = (total_bits > delta_bits) ? (total_bits - delta_bits) : 0ULL;
     bool mdl_ok = pdiff_mdl_account(saved_bits, delta_bits);
 
     /* Seal & verify outbound BusFrame32 carrying the file-diff seal */
@@ -1226,9 +1269,18 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "fork") == 0) {
         pdiff_init(logical_bytes, PDIFF_DEFAULT_SEED);
         if (is_leaf != 0u && parent_id == PDIFF_ROOT_PARENT) {
-            parent_id = (uint32_t)pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+            int32_t root_hub = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+            if (root_hub < 0) return 1;
+            parent_id = (uint32_t)root_hub;
         } else if (parent_id != PDIFF_ROOT_PARENT) {
-            while ((uint32_t)pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL) < parent_id) {}
+            if (parent_id >= PDIFF_HUB_COUNT) {
+                fprintf(stderr, "invalid --parent %u (must be < %u)\n", parent_id, PDIFF_HUB_COUNT);
+                return 2;
+            }
+            for (uint32_t k = 0u; k <= parent_id; ++k) {
+                int32_t allocated = pdiff_wasm_bus32_call(PDIFF_OP_FORK, 0u, PDIFF_ROOT_PARENT, 0ULL);
+                if (allocated < 0 || (uint32_t)allocated >= parent_id) break;
+            }
         }
         uint64_t t0 = pdiff_now_ns();
         int32_t bid = pdiff_wasm_bus32_call(PDIFF_OP_FORK, is_leaf, parent_id, 0ULL);

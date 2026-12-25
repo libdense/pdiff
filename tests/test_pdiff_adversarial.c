@@ -243,6 +243,149 @@ int main(void) {
                pdiff_decide_bus(16384ULL, 64u, PDIFF_N3A_N2_DELTA) == PDIFF_BUS_CPU_LOCAL &&
                pdiff_decide_bus(16384ULL, 1000000u, PDIFF_N3A_N2_DELTA) == PDIFF_BUS_GPU_BATCH);
 
+    /* 12. HWM1 & Bus32 epoch-wrap fail-closed (UINT64_MAX / UINT32_MAX must not wrap to 0) */
+    {
+        PdiffHwm1Frame64 f64;
+        memset(&f64, 0, sizeof(f64));
+        f64.op_code = PDIFF_OP_READ;
+        pdiff_hwm1_seal(&f64, PDIFF_KIND_REQ, 0ULL, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+        uint64_t ep64 = 0xFFFFFFFFFFFFFFFFULL;
+        bool rej64 = !pdiff_hwm1_verify(&f64, PDIFF_KIND_REQ, &ep64, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+
+        PdiffBusFrame32 f32;
+        memset(&f32, 0, sizeof(f32));
+        f32.opcode = (uint8_t)PDIFF_OP_READ;
+        pdiff_bus32_seal(&f32, PDIFF_BUS_KIND_REQ, 0u, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+        uint64_t ep32 = 0xFFFFFFFFULL;
+        bool rej32 = !pdiff_bus32_verify(&f32, PDIFF_BUS_KIND_REQ, &ep32, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+
+        /* Dispatch fail-closed must zero out_resp on reject */
+        pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
+        PdiffHwm1Frame64 out64;
+        memset(&out64, 0xAA, sizeof(out64));
+        int32_t rc64 = pdiff_dispatch_hwm1(&f64, &out64);
+        PdiffBusFrame32 out32;
+        memset(&out32, 0xAA, sizeof(out32));
+        int32_t rc32 = pdiff_dispatch_bus32(&f32, &out32);
+        check_cond("hwm1_and_bus32_epoch_wrap_fail_closed",
+                   rej64 && ep64 == 0xFFFFFFFFFFFFFFFFULL &&
+                   rej32 && ep32 == 0xFFFFFFFFULL &&
+                   rc64 == PDIFF_ERR_HWM1_REJECT && out64.magic == 0u && out64.mac32_lo == 0u &&
+                   rc32 == PDIFF_ERR_HWM1_REJECT && out32.magic == 0u && out32.mac64 == 0ULL);
+    }
+
+    /* 13. Bus32 256/256 1-bit tamper sweep + replay rejection */
+    {
+        PdiffBusFrame32 bf;
+        memset(&bf, 0, sizeof(bf));
+        bf.opcode = (uint8_t)PDIFF_OP_FORK;
+        bf.arg0 = PDIFF_ROOT_PARENT;
+        bf.arg1 = 0xCAFEBABE12345678ULL;
+        pdiff_bus32_seal(&bf, PDIFF_BUS_KIND_REQ, 1u, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+        uint32_t caught = 0u;
+        for (uint32_t bit = 0u; bit < 256u; ++bit) {
+            PdiffBusFrame32 bad = bf;
+            ((uint8_t *)&bad)[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
+            uint64_t ep = 0ULL;
+            if (!pdiff_bus32_verify(&bad, PDIFF_BUS_KIND_REQ, &ep, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1)) {
+                caught++;
+            }
+        }
+        uint64_t ep_ok = 0ULL;
+        bool ok1 = pdiff_bus32_verify(&bf, PDIFF_BUS_KIND_REQ, &ep_ok, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+        bool replay_rej = !pdiff_bus32_verify(&bf, PDIFF_BUS_KIND_REQ, &ep_ok, PDIFF_DEFAULT_K0, PDIFF_DEFAULT_K1);
+        check_cond("bus32_256_of_256_tamper_and_replay", caught == 256u && ok1 && replay_rej);
+    }
+
+    /* 14. L1 seal20 GF(2) boundary edge cases: 0, UINT64_MAX, self-inverse, associativity */
+    {
+        static const uint64_t coords[3] = {0ULL, 1ULL, 0xFFFFFFFFFFFFFFFFULL};
+        static const uint64_t vals[4] = {0ULL, 1ULL, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL};
+        int edge_ok = 1;
+        PdiffSeal20 z;
+        memset(&z, 0, sizeof(z));
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            PdiffSeal20 s0 = z;
+            pdiff_seal20_xor_update(&s0, coords[ci], 0ULL);
+            if (!pdiff_seal20_eq(&s0, &z)) edge_ok = 0;
+            for (uint32_t vi = 0u; vi < 4u; ++vi) {
+                PdiffSeal20 s1 = z;
+                pdiff_seal20_xor_update(&s1, coords[ci], vals[vi]);
+                pdiff_seal20_xor_rewind(&s1, coords[ci], vals[vi]);
+                if (!pdiff_seal20_eq(&s1, &z)) edge_ok = 0;
+                PdiffSeal20 s2 = z;
+                pdiff_seal20_xor_update(&s2, coords[ci], vals[vi]);
+                pdiff_seal20_xor_update(&s2, coords[ci], vals[vi]);
+                if (!pdiff_seal20_eq(&s2, &z)) edge_ok = 0;
+            }
+            /* Associativity: (a ^ b) ^ c == a ^ (b ^ c) */
+            PdiffSeal20 lhs = z, rhs = z, tmp = z;
+            pdiff_seal20_xor_update(&lhs, coords[ci], vals[1]);
+            pdiff_seal20_xor_update(&lhs, coords[ci], vals[2]);
+            pdiff_seal20_xor_update(&lhs, coords[ci], vals[3]);
+            pdiff_seal20_xor_update(&rhs, coords[ci], vals[1]);
+            pdiff_seal20_xor_update(&tmp, coords[ci], vals[2]);
+            pdiff_seal20_xor_update(&tmp, coords[ci], vals[3]);
+            pdiff_seal20_xor_merge(&rhs, &tmp);
+            if (!pdiff_seal20_eq(&lhs, &rhs)) edge_ok = 0;
+        }
+        check_cond("l1_seal20_gf2_edge_cases", edge_ok == 1);
+    }
+
+    /* 15. Sheaf-IPR quarantine refusal (even empty src) + fork from quarantined/tampered parent */
+    {
+        pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
+        int32_t q_dst = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+        int32_t q_src = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+        pdiff_n3a_set_trit(&g_pdiff_hwm_tbl, (uint32_t)q_dst, PDIFF_N3A_QUARANTINED);
+        int32_t m_qdst = pdiff_merge((uint32_t)q_dst, (uint32_t)q_src);
+        int32_t f_qpar = pdiff_fork((uint32_t)q_dst, 0u);
+        int32_t f_qleaf = pdiff_fork((uint32_t)q_dst, 1u);
+
+        /* Tampered parent hub MAC32 must fail-closed on fork */
+        int32_t t_par = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+        g_pdiff_cav.hubs[t_par].bloom64 ^= 1ULL;
+        int32_t f_tpar = pdiff_fork((uint32_t)t_par, 1u);
+
+        /* Glean sheaf_h0_merge_step law: conflict=1 leaves val unchanged, conflict=0 XORs src_delta */
+        uint64_t g_keep = pdiff_glean_sheaf_merge_slot(0x123456789ABCDEF0ULL, 0xFEDCBA9876543210ULL, 1u);
+        uint64_t g_xor  = pdiff_glean_sheaf_merge_slot(0x123456789ABCDEF0ULL, 0xFEDCBA9876543210ULL, 0u);
+        check_cond("sheaf_quarantine_and_parent_fork_fail_closed",
+                   m_qdst == PDIFF_ERR_QUARANTINED &&
+                   f_qpar == PDIFF_ERR_QUARANTINED &&
+                   f_qleaf == PDIFF_ERR_QUARANTINED &&
+                   f_tpar == PDIFF_ERR_MAC_TAMPER &&
+                   pdiff_n3a_get(&g_pdiff_hwm_tbl, (uint32_t)t_par) == PDIFF_N3A_QUARANTINED &&
+                   g_keep == 0x123456789ABCDEF0ULL &&
+                   g_xor == (0x123456789ABCDEF0ULL ^ 0xFEDCBA9876543210ULL));
+    }
+
+    /* 16. WAL 64-step partial rewind + refill to 64 + overflow + full rewind back to virgin seal */
+    {
+        pdiff_init(1099511627776ULL, PDIFF_DEFAULT_SEED);
+        int32_t br = pdiff_fork(PDIFF_ROOT_PARENT, 0u);
+        uint64_t v0 = pdiff_read((uint32_t)br, 7777ULL);
+        for (uint32_t i = 0u; i < PDIFF_N5_WAL_CAP; ++i) {
+            if (pdiff_write((uint32_t)br, 7777ULL, pdiff_splitmix64((uint64_t)i + 55ULL) | 1ULL) != PDIFF_OK) {
+                g_failures++;
+            }
+        }
+        int32_t r10 = pdiff_rewind(10u);
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            if (pdiff_write((uint32_t)br, 7777ULL, pdiff_splitmix64((uint64_t)i + 99ULL) | 1ULL) != PDIFF_OK) {
+                g_failures++;
+            }
+        }
+        int32_t ovf2 = pdiff_write((uint32_t)br, 7777ULL, 0x1ULL);
+        int32_t r64 = pdiff_rewind(0u);
+        PdiffSeal20 z;
+        memset(&z, 0, sizeof(z));
+        check_cond("wal_64_partial_refill_overflow_and_full_rewind",
+                   r10 == 10 && ovf2 == PDIFF_ERR_WAL_OVERFLOW && r64 == 64 &&
+                   pdiff_read((uint32_t)br, 7777ULL) == v0 &&
+                   pdiff_seal20_eq(pdiff_l1_seal_memo(), &z));
+    }
+
     printf("ADVERSARIAL_SUMMARY failures=%d\n", g_failures);
     return (g_failures == 0) ? 0 : 1;
 }

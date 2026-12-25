@@ -179,8 +179,13 @@ function parseArgs(argv) {
   for (let i = 0; i < raw.length; i++) {
     const a = raw[i];
     if (a === "--bytes" && i + 1 < raw.length) bytes = BigInt(raw[++i]);
-    else if (a === "--ops" && i + 1 < raw.length) ops = Number(raw[++i]);
-    else if (a === "--wasm") forceWasm = true;
+    else if (a === "--ops" && i + 1 < raw.length) {
+      const parsed = Number(raw[++i]);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffffffff) {
+        throw new Error(`--ops must be an integer in [0, 4294967295], got: ${raw[i]}`);
+      }
+      ops = parsed;
+    } else if (a === "--wasm") forceWasm = true;
     else if (a === "--json") jsonOut = true;
     else if (a === "-h" || a === "--help") cmd = "help";
     else positional.push(a);
@@ -320,6 +325,9 @@ async function main() {
       return;
     }
     const steps = opts.positional.length > 1 ? Number(opts.positional[1]) : 0;
+    if (!Number.isInteger(steps) || steps < 0 || steps > 0xffffffff) {
+      throw new Error(`rewind steps must be an integer in [0, 4294967295], got: ${opts.positional[1]}`);
+    }
     const rew = ex.pdiff_wasm_bus32_call(OP_REWIND, 0, steps, 0n);
     const frame = readBus32Out(ex.memory, ex.pdiff_bus_out_ptr());
     const out = {

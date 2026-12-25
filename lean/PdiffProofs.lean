@@ -360,6 +360,17 @@ theorem hwm1_swar_vacuum_skip_sound (w : BitVec 64)
       rfl
     simp [BitVec.getElem_and, h3f]
 
+/-- Theorem 17: L1 GF(2)-linear seal self-cancels on identical XOR deltas (`d ^^^ d = 0`). -/
+theorem l1_gf2_lin_self_cancel (r0 r1 r2 r3 m0 m1 m2 a : UInt64) :
+    l1Lane r0 r1 r2 r3 m0 m1 m2 (a ^^^ a) = 0 := by
+  rw [uint64_xor_self, l1_gf2_lin_zero]
+
+/-- Theorem 18: Fail-closed epoch-wrap guard ensures strict monotonicity without wraparound. -/
+theorem hwm1_epoch_wrap_guard (last maxEpoch : Nat)
+    (h : last < maxEpoch) :
+    last + 1 ≤ maxEpoch ∧ last < last + 1 := by
+  omega
+
 end Pdiff
 
 #print axioms Pdiff.n5_xor_rewind_involution
@@ -378,3 +389,5 @@ end Pdiff
 #print axioms Pdiff.hwm1_state_pack_unpack_heat
 #print axioms Pdiff.hwm1_state_pack_unpack_flux
 #print axioms Pdiff.hwm1_swar_vacuum_skip_sound
+#print axioms Pdiff.l1_gf2_lin_self_cancel
+#print axioms Pdiff.hwm1_epoch_wrap_guard

@@ -433,6 +433,7 @@ PDIFF_HD_COMPACT void pdiff_hwm1_seal(PdiffHwm1Frame64 *f, uint32_t kind, uint64
 PDIFF_HD_COMPACT bool pdiff_hwm1_verify(const PdiffHwm1Frame64 *f, uint32_t exp_kind,
                                         uint64_t *last_epoch, uint64_t k0, uint64_t k1) {
     if (!f || !last_epoch) return false;
+    if (*last_epoch == 0xFFFFFFFFFFFFFFFFULL) return false;
     if (f->magic != PDIFF_MAGIC_HWM1 || f->kind != exp_kind) return false;
     if (f->epoch != (*last_epoch + 1ULL)) return false;
     uint64_t tag = pdiff_hwm1_mac64((const uint8_t *)f, 56u, k0, k1);
@@ -454,6 +455,7 @@ PDIFF_HD_COMPACT void pdiff_bus32_seal(PdiffBusFrame32 *f, uint8_t kind, uint32_
 PDIFF_HD_COMPACT bool pdiff_bus32_verify(const PdiffBusFrame32 *f, uint8_t exp_kind,
                                          uint64_t *last_epoch, uint64_t k0, uint64_t k1) {
     if (!f || !last_epoch) return false;
+    if (*last_epoch >= 0xFFFFFFFFULL) return false;
     if (f->magic != PDIFF_MAGIC_HWM1 || f->kind != exp_kind) return false;
     if ((uint64_t)f->epoch != (*last_epoch + 1ULL)) return false;
     uint64_t tag = pdiff_hwm1_mac64((const uint8_t *)f, 24u, k0, k1);
@@ -531,36 +533,42 @@ PDIFF_HD_COMPACT uint64_t pdiff_gf2_lin64(uint64_t key, uint64_t delta) {
            pdiff_rotl64(delta, r3);
 }
 
+#ifdef __cplusplus
+#define PDIFF_ZERO_INIT {}
+#else
+#define PDIFF_ZERO_INIT {0}
+#endif
+
 PDIFF_HD uint64_t pdiff_glean_n2_apply(uint64_t val, uint64_t xor_delta) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     w.slot_val[0] = val;
     pdiff_n2_overlay_step(&w, (int64_t)xor_delta);
     return w.slot_val[0];
 }
 
 PDIFF_HD uint64_t pdiff_glean_n2_rewind(uint64_t val, uint64_t xor_delta) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     w.slot_val[0] = val;
     pdiff_n2_overlay_step_back(&w, (int64_t)xor_delta);
     return w.slot_val[0];
 }
 
 PDIFF_HD uint64_t pdiff_glean_sheaf_merge_slot(uint64_t val, uint64_t src_delta, uint32_t has_conflict) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     w.slot_val[0] = val;
     pdiff_sheaf_h0_merge_step(&w, (int64_t)src_delta, (int64_t)has_conflict);
     return w.slot_val[0];
 }
 
 PDIFF_HD uint8_t pdiff_glean_n5_frame_fwd(uint8_t tile, uint8_t neigh, uint32_t frame_idx, uint32_t blk_id) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     w.tile_b[0] = (uint32_t)tile;
     pdiff_n5_gpu_frame_step(&w, (int64_t)neigh, (int64_t)frame_idx, (int64_t)blk_id);
     return (uint8_t)(w.tile_b[0] & 0xFFu);
 }
 
 PDIFF_HD uint8_t pdiff_glean_n5_frame_back(uint8_t tile, uint8_t neigh, uint32_t frame_idx, uint32_t blk_id) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     w.tile_b[0] = (uint32_t)tile;
     pdiff_n5_gpu_frame_step_back(&w, (int64_t)neigh, (int64_t)frame_idx, (int64_t)blk_id);
     return (uint8_t)(w.tile_b[0] & 0xFFu);
@@ -573,7 +581,7 @@ PDIFF_HD_COMPACT void pdiff_seal20_xor_update(PdiffSeal20 *s, uint64_t coord, ui
     uint64_t d0 = pdiff_gf2_lin64(k0, xor_delta);
     uint64_t d1 = pdiff_gf2_lin64(k1, xor_delta);
     uint64_t d2 = pdiff_gf2_lin64(k2, xor_delta);
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = s->w[i];
     pdiff_l1_seal20_step(&w, (int64_t)d0, (int64_t)d1, (int64_t)d2);
     for (uint32_t i = 0u; i < 5u; ++i) s->w[i] = w.seal_w[i];
@@ -586,14 +594,14 @@ PDIFF_HD_COMPACT void pdiff_seal20_xor_rewind(PdiffSeal20 *s, uint64_t coord, ui
     uint64_t d0 = pdiff_gf2_lin64(k0, xor_delta);
     uint64_t d1 = pdiff_gf2_lin64(k1, xor_delta);
     uint64_t d2 = pdiff_gf2_lin64(k2, xor_delta);
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = s->w[i];
     pdiff_l1_seal20_step_back(&w, (int64_t)d0, (int64_t)d1, (int64_t)d2);
     for (uint32_t i = 0u; i < 5u; ++i) s->w[i] = w.seal_w[i];
 }
 
 PDIFF_HD void pdiff_seal20_xor_merge(PdiffSeal20 *dst, const PdiffSeal20 *src) {
-    pdiff_world w;
+    pdiff_world w = PDIFF_ZERO_INIT;
     for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = dst->w[i];
     pdiff_l1_seal20_merge(&w, (int64_t)src->w[0], (int64_t)src->w[1],
                           (int64_t)src->w[2], (int64_t)src->w[3], (int64_t)src->w[4]);

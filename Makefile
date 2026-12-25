@@ -2,7 +2,7 @@ CC       ?= gcc
 CLANG    ?= clang
 WASM_CC  ?= clang
 NVCC     ?= nvcc
-GLEAN    ?= /home/meganerd/colony-workflows/glean/.build/toolchain/bin/glean
+GLEAN    ?= $(HOME)/colony-workflows/glean/.build/toolchain/bin/glean
 CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -Wno-unused-function -ffp-contract=off -Wstack-usage=4096 -Iinclude -Ibuild
 WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Ibuild
 GPU_LOCK := /dev/shm/colony_rtx3070_gpu.lock
