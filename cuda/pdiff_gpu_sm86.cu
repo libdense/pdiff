@@ -308,11 +308,12 @@ __global__ void PDIFF_LAUNCH_BOUNDS k_pdiff_swarm_5phase(uint32_t bursts) {
         }
 
         uint32_t base_cid = b * (gridDim.x * (256u * PDIFF_GPU_CANDS_PER_THR)) + gtid * PDIFF_GPU_CANDS_PER_THR;
+        uint32_t h_in = base_cid * PDIFF_BIJ_STRIDE32 + sbyte * 0x85EBCA6Bu;
 
         #pragma unroll 1
-        for (uint32_t k = 0u; k < PDIFF_GPU_CANDS_PER_THR; ++k) {
+        for (uint32_t k = 0u; k < PDIFF_GPU_CANDS_PER_THR; ++k, h_in += PDIFF_BIJ_STRIDE32) {
             uint32_t cid = base_cid + k;
-            uint32_t h32 = pdiff_arx32(cid * PDIFF_BIJ_STRIDE32 + sbyte * 0x85EBCA6Bu);
+            uint32_t h32 = pdiff_arx32(h_in);
 
             /* Phase 2a: 100% fatal/Byzantine quarantine (sector quarantined OR cid % 64 == 63) */
             if (trit == PDIFF_N3A_QUARANTINED || (cid & 63u) == 63u) {

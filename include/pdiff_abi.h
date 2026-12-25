@@ -29,7 +29,7 @@
 #define PDIFF_HD_COMPACT __host__ __device__ __forceinline__
 #elif defined(__wasm__)
 #define PDIFF_HD static inline
-#define PDIFF_HD_COMPACT static __attribute__((noinline))
+#define PDIFF_HD_COMPACT static __attribute__((noinline, minsize))
 #else
 #define PDIFF_HD static inline
 #define PDIFF_HD_COMPACT static inline
@@ -329,14 +329,14 @@ PDIFF_HD uint64_t pdiff_rotl64(uint64_t x, unsigned r) {
     return (x << s) | (x >> ((64u - s) & 63u));
 }
 
-PDIFF_HD_COMPACT uint64_t pdiff_splitmix64(uint64_t x) {
+PDIFF_HD uint64_t pdiff_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31u);
 }
 
-PDIFF_HD_COMPACT uint64_t pdiff_arx64(uint64_t x) {
+PDIFF_HD uint64_t pdiff_arx64(uint64_t x) {
     x ^= x >> 29u;
     x *= 0x5471DD78105CDF47ULL;
     x ^= x >> 27u;
@@ -350,6 +350,18 @@ PDIFF_HD uint32_t pdiff_arx32(uint32_t x) {
     x ^= x >> 15u;
     x *= 0x846CA68Bu;
     return x ^ (x >> 16u);
+}
+
+PDIFF_HD uint32_t pdiff_ctz32_nz(uint32_t x) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+    return (uint32_t)(__ffs((int)x) - 1);
+#elif defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 1u) == 0u) { x >>= 1u; n++; }
+    return n;
+#endif
 }
 
 PDIFF_HD uint32_t pdiff_ctz64(uint64_t x) {
@@ -464,17 +476,17 @@ PDIFF_HD_COMPACT bool pdiff_bus32_verify(const PdiffBusFrame32 *f, uint8_t exp_k
     return true;
 }
 
-/* Active fail-closed Hub & Leaf MAC32 integrity authentication */
-PDIFF_HD_COMPACT uint32_t pdiff_hub_compute_mac32(const PdiffHub128 *h) {
+/* Active fail-closed Hub & Leaf MAC32 integrity authentication (O(active) ctz64 walk) */
+PDIFF_HD uint32_t pdiff_hub_compute_mac32(const PdiffHub128 *h) {
     uint64_t acc = ((uint64_t)h->parent_id) |
                    ((uint64_t)h->active_mask << 32u) |
                    ((uint64_t)h->flags << 48u);
     acc = pdiff_arx64(acc ^ h->bloom64 ^ ((uint64_t)h->depth << 32u) ^ h->epoch ^ 0x48554233324D4143ULL);
-    uint32_t m = h->active_mask;
-    for (uint32_t s = 0u; s < PDIFF_HUB_SLOTS; ++s) {
-        if (((m >> s) & 1u) != 0u) {
-            acc = pdiff_arx64(acc ^ h->slots[s].coord ^ pdiff_rotl64(h->slots[s].xor_delta, s * 7u + 13u));
-        }
+    uint32_t m = (uint32_t)h->active_mask & ((1u << PDIFF_HUB_SLOTS) - 1u);
+    while (m != 0u) {
+        uint32_t s = pdiff_ctz32_nz(m);
+        m &= (m - 1u);
+        acc = pdiff_arx64(acc ^ h->slots[s].coord ^ pdiff_rotl64(h->slots[s].xor_delta, s * 7u + 13u));
     }
     return (uint32_t)((acc ^ (acc >> 32u)) & 0xFFFFFFFFu);
 }
@@ -674,6 +686,27 @@ PDIFF_HD uint32_t pdiff_softshape_classify(uint64_t f0, uint64_t f1, uint64_t f2
 
 /* Register-only 64-bit XOR-merge verifier law for SwarmChamber QMC (compact, zero-spill) */
 PDIFF_HD uint64_t pdiff_eval_branch_law(uint64_t w0, uint64_t w1, uint64_t base_v, uint64_t delta_v) {
+#ifndef __wasm__
+    if (w0 == 0ULL) return base_v;
+    if ((w0 >> 16u) == 0ULL) {
+        uint32_t ins = (uint32_t)w0;
+        uint32_t dst = (ins >> 3u) & 3u;
+        if (dst != 0u) return base_v;
+        uint32_t op  = ins & 7u;
+        uint32_t sa  = (ins >> 5u) & 3u;
+        uint32_t sb  = (ins >> 7u) & 3u;
+        uint64_t a = (sa == 0u) ? base_v : (sa == 1u) ? delta_v : (sa == 2u) ? w0 : w1;
+        uint64_t b = (sb == 0u) ? base_v : (sb == 1u) ? delta_v : (sb == 2u) ? w0 : w1;
+        if      (op == 1u) return a ^ b;
+        else if (op == 2u) return a + b;
+        else if (op == 3u) return a - b;
+        else if (op == 4u) return a & b;
+        else if (op == 5u) return a | b;
+        else if (op == 6u) return pdiff_rotl64(a, (unsigned)((ins >> 9u) & 63u));
+        else if (op == 7u) return a ^ (a >> 1u);
+        return a;
+    }
+#endif
     uint64_t r0 = base_v;
     uint64_t r1 = delta_v;
     uint64_t r2 = w0;

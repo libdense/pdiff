@@ -371,6 +371,13 @@ theorem hwm1_epoch_wrap_guard (last maxEpoch : Nat)
     last + 1 ≤ maxEpoch ∧ last < last + 1 := by
   omega
 
+/-- Theorem 19 (Campaign 3 Superopt): Single-instruction 16-bit branch law (`w0 < 2^16`)
+    terminates in exactly 1 step (`w0 >>> 16 = 0`), validating the 1-instruction fast path. -/
+theorem branch_law_single_insn_shift_zero (w0 : Nat) (h : w0 < 65536) :
+    w0 >>> 16 = 0 := by
+  rw [Nat.shiftRight_eq_div_pow]
+  omega
+
 end Pdiff
 
 #print axioms Pdiff.n5_xor_rewind_involution
@@ -391,3 +398,4 @@ end Pdiff
 #print axioms Pdiff.hwm1_swar_vacuum_skip_sound
 #print axioms Pdiff.l1_gf2_lin_self_cancel
 #print axioms Pdiff.hwm1_epoch_wrap_guard
+#print axioms Pdiff.branch_law_single_insn_shift_zero

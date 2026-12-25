@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Pure-Softspace / Pure-Softerspace Zero-Copy Reversible Branching, <code>O(dirty)</code> Diffing &amp; Sheaf-IPR (<code>H¹ == 0</code>) Atomic Merging</strong><br/>
-  Freestanding ISO C11 (<code>&lt;= 4 KiB</code> Stack) · 0-Import <code>wasm32</code> (14,969 B) · Portable CUDA <code>sm_75</code>/<code>sm_86</code> (40 regs) · Lean 4.37.1 (16 Theorems)
+  Freestanding ISO C11 (<code>&lt;= 4 KiB</code> Stack) · 0-Import <code>wasm32</code> (15,622 B) · Portable CUDA <code>sm_75</code>/<code>sm_86</code> (38 regs) · Lean 4.37.1 (19 Theorems)
 </p>
 
 ---
@@ -35,17 +35,17 @@ All 5 compilation targets produce the exact same deterministic selftest digest *
 
 | Target / Suite | Measured Result | Key Invariant |
 |---|---|---|
-| **Native C11 (GCC 12 `-O3`, `bench-fast`)** | **50.03 Mops/s** (`19 ns/op`, digest `0xd3be86cdcca2ec2c`) | Active `mac32`-verified Bloom64 `O(1)` read + `L1` 20 B seal |
-| **Native C11 (GCC 12 `-O3`, `bench`)** | **5.62 Mops/s** (`177 ns/op`, digest `0xea904742275ef70f`) | Full `mac32`-verified `write -> read -> L1 seal -> uncheated N5 rewind` |
-| **WASM32 (`wasm/pdiff.wasm`, `bench-fast`)** | **6.36 Mops/s** (digest `0xd3be86cdcca2ec2c`) | **14,969 B** (`<= 16 KiB`), **0 imports**, async `WebAssembly.instantiate`, bidirectional `BusFrame32`/`HWM1` |
-| **WASM32 (`wasm/pdiff.wasm`, `bench`)** | **2.39 Mops/s** (digest `0xea904742275ef70f`) | Bit-exact parity with native C11 |
-| **RTX 3070 `sm_86` Fused CUDA Graph** | **108,527,616 evals in 4.137 ms** (**26.235 Gevals/s**, `4.360 ms` wall) | **40 regs** (`100%` occupancy), **48,408 B** VRAM, **0 B** stack/spills, **0** FMA/`LDGSTS`, **1** fused N5 kernel, on-device Da'at seal, equal-burst `ap7b_coupled=1`, **0 B** hot disk |
-| **CUDA `sm_75` Portability Build** | Clean cubin, **42 regs**, **0 B** stack/spills, **0** FMA, **0** `LDGSTS` | Zero Ampere-only PTX (`cp.async`/`mbarrier`) |
+| **Native C11 (GCC `-O3`, `bench-fast`)** | **65.59 Mops/s** (`15 ns/op`, `+13.8%` vs `57.63 Mops/s`, digest `0xd3be86cdcca2ec2c`) | Active `mac32`-verified Bloom64 `O(1)` read + `L1` 20 B seal |
+| **Native C11 (GCC `-O3`, `bench`)** | **11.12 Mops/s** (`89 ns/op`, `+54.0%` vs `7.22 Mops/s`, digest `0xea904742275ef70f`) | Full `mac32`-verified `write -> read -> L1 seal -> uncheated N5 rewind` |
+| **WASM32 (`wasm/pdiff.wasm`, `bench-fast`)** | **15.69 Mops/s** (`+42.0%` vs `11.05 Mops/s`, digest `0xd3be86cdcca2ec2c`) | **15,622 B** (`<= 16 KiB`), **0 imports**, async `WebAssembly.instantiate`, bidirectional `BusFrame32`/`HWM1` |
+| **WASM32 (`wasm/pdiff.wasm`, `bench`)** | **4.66 Mops/s** (`+50.8%` vs `3.09 Mops/s`, digest `0xea904742275ef70f`) | Bit-exact parity with native C11 |
+| **RTX 3070 `sm_86` Fused CUDA Graph** | **108,527,616 evals in 4.723 ms** (**22.980 Gevals/s**, `+25.2%` vs `5.915 ms` / `18.349 Gevals/s`) | **38 regs** (`100%` occupancy, down from `40`), **48,408 B** VRAM, **0 B** stack/spills, **0** FMA/`LDGSTS`/`cudaMemset`, `PDIFF_NO_GPU_LOCK=1` |
+| **CUDA `sm_75` Portability Build** | Clean cubin, **39 regs** (down from `42`), **0 B** stack/spills, **0** FMA, **0** `LDGSTS` | Zero Ampere-only PTX (`cp.async`/`mbarrier`) |
+| **Glean `0.8.1` Law Spine** | `-DGLEAN_TRUE` **79/79** (`0` wrong), `closed = true`, `foreign = []` | `law/pdiff_world.lean` -> `receipts/seal_pdiff_world.json` |
 | **CPU Binary Roofline (`bin/pdiff`)** | `.bss = 15,872 B` (`<= 16 KiB`), **0 warnings** under `-Wstack-usage=4096`, **0** CPU FMA | GCC `-O0 == -O3 == Clang -O3 == WASM == GPU` |
-| **Adversarial Suite (ASan + UBSan)** | **25/25 PASS** (`0` failures) | `128/128` Pass-H, `512/512` HWM1, `256/256` Bus32, Hub/Leaf `mac32` tamper, uncheated 12K+1K `memcmp == 0`, `64/64` MDL, WAL overflow, Sheaf `H¹` |
-| **Lean `4.37.1` Pure-Kernel Proofs** | **16 theorems verified** (`-DwarningAsError=true`, `0` sorry, `0` custom axioms) | Pure Lean `Init` kernel (`0` Mathlib) including 1-byte HWM1 pack/unpack & 8-sector SWAR vacuum soundness |
-| **SoftspaceOracle v6 Strict Audit** | **7/7 PASS**, **10000 bp** (`purity=1.0`, `v=0`, `bn=0`) | `--strict-zero-lut --require-hwm1 --no-cold-alloc --check-cuda --check-lean --check-wasm` |
-| **Clean-Room Verifier (`verify_pdiff.py`)** | **10/10 PASS** (`python3 -B -O`) | Zero `assert`, full 5-way parity + `-Wstack-usage=4096` + WASM Bus32 + Lean + live GPU |
+| **Adversarial Suite (ASan + UBSan)** | **30/30 PASS** (`0` failures) | `128/128` Pass-H, `512/512` HWM1, `256/256` Bus32, Hub/Leaf `mac32` tamper, uncheated 12K+1K `memcmp == 0`, `64/64` MDL, WAL overflow, Sheaf `H¹` |
+| **Lean `4.37.1` Pure-Kernel Proofs** | **19 theorems verified** (`-DwarningAsError=true`, `0` sorry, `0` custom axioms) | Pure Lean `Init` kernel (`0` Mathlib) including single-insn branch law fast-path soundness |
+| **SoftspaceOracle v7 & v6 Strict Audit** | **v7 4/4 PASS** & **v6 3/3 PASS**, **10000 bp** (`purity=1.0`, `v=0`, `bn=0`) | `--strict-zero-lut --require-hwm1` |
 
 ---
 

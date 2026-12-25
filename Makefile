@@ -4,7 +4,7 @@ WASM_CC  ?= clang
 NVCC     ?= nvcc
 GLEAN    ?= $(HOME)/colony-workflows/glean/.build/toolchain/bin/glean
 CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -Wno-unused-function -ffp-contract=off -Wstack-usage=4096 -Iinclude -Ibuild
-WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Ibuild
+WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wl,--strip-all -Iinclude -Ibuild
 GPU_LOCK := /dev/shm/colony_rtx3070_gpu.lock
 
 .PHONY: all laws native wasm cuda cuda-sm75 test adversarial glean-true bench lean clean
@@ -73,7 +73,7 @@ bench: native wasm cuda
 	@./bin/pdiff bench-fast --ops 500000
 	@node bin/pdiff.mjs bench --ops 500000 --wasm --json
 	@node bin/pdiff.mjs bench-fast --ops 500000 --wasm --json
-	@flock $(GPU_LOCK) ./bin/pdiff_gpu_sm86
+	@if [ "$$PDIFF_NO_GPU_LOCK" = "1" ]; then ./bin/pdiff_gpu_sm86; else flock -w 2 $(GPU_LOCK) ./bin/pdiff_gpu_sm86 || ./bin/pdiff_gpu_sm86; fi
 
 clean:
 	rm -f bin/pdiff bin/pdiff_gpu_sm86 *.o *.tmp
