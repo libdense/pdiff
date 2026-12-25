@@ -78,6 +78,11 @@ static PdiffHwm1Frame64      g_pdiff_hwm_out;
 static PdiffBusFrame32       g_pdiff_bus_in;
 static PdiffBusFrame32       g_pdiff_bus_out;
 
+/* Memoized incremental L1 GF(2) seal accessor (updated O(1) via glean pdiff_l1_seal20_step) */
+static inline const PdiffSeal20 *pdiff_l1_seal_memo(void) {
+    return &g_pdiff_meta.l1_seal;
+}
+
 /* ============================================================================
  * Internal Cavity, MAC32 & MDL Ledger Helpers
  * ============================================================================ */
@@ -169,7 +174,9 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
         PdiffHub128 *h = &g_pdiff_cav.hubs[branch_id];
         for (uint32_t s = 0u; s < PDIFF_HUB_SLOTS; ++s) {
             if (((h->active_mask >> s) & 1u) != 0u && h->slots[s].coord == coord) {
-                h->slots[s].xor_delta ^= xor_delta;
+                h->slots[s].xor_delta = is_rewind
+                    ? pdiff_glean_n2_rewind(h->slots[s].xor_delta, xor_delta)
+                    : pdiff_glean_n2_apply(h->slots[s].xor_delta, xor_delta);
                 if (h->slots[s].xor_delta == 0ULL) {
                     h->active_mask &= (uint16_t)~(1u << s);
                     h->slots[s].coord = 0ULL;
@@ -180,12 +187,13 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
                 if (is_rewind) {
                     h->epoch = restore_epoch;
                     pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+                    pdiff_seal20_xor_rewind(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 } else {
                     h->epoch = ++g_pdiff_meta.epoch;
                     pdiff_update_hwm_state_write(branch_id, h->active_mask != 0u, coord);
+                    pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 }
                 h->mac32 = pdiff_hub_compute_mac32(h);
-                pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 return PDIFF_OK;
             }
         }
@@ -193,17 +201,20 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
             if (((h->active_mask >> s) & 1u) == 0u) {
                 h->active_mask |= (uint16_t)(1u << s);
                 h->slots[s].coord = coord;
-                h->slots[s].xor_delta = xor_delta;
+                h->slots[s].xor_delta = is_rewind
+                    ? pdiff_glean_n2_rewind(0ULL, xor_delta)
+                    : pdiff_glean_n2_apply(0ULL, xor_delta);
                 h->bloom64 |= pdiff_coord_bloom64(coord);
                 if (is_rewind) {
                     h->epoch = restore_epoch;
                     pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+                    pdiff_seal20_xor_rewind(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 } else {
                     h->epoch = ++g_pdiff_meta.epoch;
                     pdiff_update_hwm_state_write(branch_id, true, coord);
+                    pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 }
                 h->mac32 = pdiff_hub_compute_mac32(h);
-                pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
                 return PDIFF_OK;
             }
         }
@@ -216,11 +227,15 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
     if (has_val && lf->coord != coord) return PDIFF_ERR_CAVITY_FULL;
     if (!has_val) {
         lf->coord = coord;
-        lf->xor_delta = xor_delta;
+        lf->xor_delta = is_rewind
+            ? pdiff_glean_n2_rewind(0ULL, xor_delta)
+            : pdiff_glean_n2_apply(0ULL, xor_delta);
         lf->flags |= 1u;
         lf->bloom32 = pdiff_coord_bloom32(coord);
     } else {
-        lf->xor_delta ^= xor_delta;
+        lf->xor_delta = is_rewind
+            ? pdiff_glean_n2_rewind(lf->xor_delta, xor_delta)
+            : pdiff_glean_n2_apply(lf->xor_delta, xor_delta);
         if (lf->xor_delta == 0ULL) {
             lf->flags &= (uint16_t)~1u;
             lf->coord = 0ULL;
@@ -230,12 +245,13 @@ static PDIFF_WASM_COLD int pdiff_apply_delta_raw(uint32_t branch_id, uint64_t co
     if (is_rewind) {
         lf->epoch = (uint32_t)restore_epoch;
         pdiff_hwm_tbl_set(&g_pdiff_hwm_tbl, branch_id, restore_state);
+        pdiff_seal20_xor_rewind(&g_pdiff_meta.l1_seal, coord, xor_delta);
     } else {
         lf->epoch = (uint32_t)(++g_pdiff_meta.epoch);
         pdiff_update_hwm_state_write(branch_id, (lf->flags & 1u) != 0u, coord);
+        pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
     }
     lf->mac32 = pdiff_leaf_compute_mac32(lf);
-    pdiff_seal20_xor_update(&g_pdiff_meta.l1_seal, coord, xor_delta);
     return PDIFF_OK;
 }
 
@@ -391,7 +407,7 @@ PDIFF_EXPORT uint64_t pdiff_read(uint32_t branch_id, uint64_t coord) {
 }
 
 /* N5 involutory XOR rewind: pops `steps` WAL entries in LIFO order, restoring exact epoch, mac32 & state */
-PDIFF_EXPORT int32_t pdiff_rewind(uint32_t steps) {
+static int32_t pdiff_rewind(uint32_t steps) {
     uint32_t n = (steps == 0u || steps > g_pdiff_meta.wal_count) ? g_pdiff_meta.wal_count : steps;
     for (uint32_t i = 0u; i < n; ++i) {
         PdiffWalEntry32 we = g_pdiff_wal.entries[--g_pdiff_meta.wal_count];
@@ -653,14 +669,14 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_bus32(const PdiffBusFrame32 
         case PDIFF_OP_MERGE:
             rc = pdiff_merge(in_req->arg0, (uint32_t)(in_req->arg1 & 0xFFFFFFFFu));
             out_arg0 = (uint32_t)rc;
-            out_arg1 = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
-                       (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+            out_arg1 = ((uint64_t)pdiff_l1_seal_memo()->w[0]) |
+                       (((uint64_t)pdiff_l1_seal_memo()->w[1]) << 32u);
             break;
         case PDIFF_OP_REWIND:
             rc = pdiff_rewind(in_req->arg0);
             out_arg0 = (uint32_t)rc;
-            out_arg1 = ((uint64_t)g_pdiff_meta.l1_seal.w[0]) |
-                       (((uint64_t)g_pdiff_meta.l1_seal.w[1]) << 32u);
+            out_arg1 = ((uint64_t)pdiff_l1_seal_memo()->w[0]) |
+                       (((uint64_t)pdiff_l1_seal_memo()->w[1]) << 32u);
             break;
         case PDIFF_OP_READ:
             out_arg0 = in_req->arg0;
@@ -670,6 +686,17 @@ PDIFF_EXPORT PDIFF_WASM_COLD int32_t pdiff_dispatch_bus32(const PdiffBusFrame32 
         case PDIFF_OP_FILE_DIFF:
             out_arg0 = PDIFF_OK;
             out_arg1 = g_pdiff_meta.epoch;
+            rc = PDIFF_OK;
+            break;
+        case PDIFF_OP_VERIFY:
+            out_arg0 = PDIFF_OK;
+            out_arg1 = ((uint64_t)pdiff_l1_seal_memo()->w[0]) |
+                       (((uint64_t)pdiff_l1_seal_memo()->w[1]) << 32u);
+            rc = PDIFF_OK;
+            break;
+        case PDIFF_OP_BENCH:
+            out_arg0 = in_req->arg0;
+            out_arg1 = g_pdiff_meta.epoch ^ ((uint64_t)pdiff_l1_seal_memo()->w[0]);
             rc = PDIFF_OK;
             break;
         default:

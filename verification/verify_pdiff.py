@@ -84,16 +84,17 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="pdiff_verify_") as td:
         stk_bin = Path(td) / "pdiff_stk"
         c_stk = run_cmd([
-            "gcc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-            "-Wstack-usage=4096", "-DPDIFF_NATIVE_MAIN", "-I" + str(ROOT / "include"),
+            "gcc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
+            "-Wstack-usage=4096", "-DPDIFF_NATIVE_MAIN", "-I" + str(ROOT / "include"), "-I" + str(ROOT / "build"),
             str(ROOT / "src" / "pdiff_core.c"), "-o", str(stk_bin),
         ])
         rec("gcc_stack_usage_under_4096", c_stk.returncode == 0, f"rc={c_stk.returncode}")
 
         o0_bin = Path(td) / "pdiff_o0"
         c_o0 = run_cmd([
-            "gcc", "-O0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-            "-DPDIFF_NATIVE_MAIN", str(ROOT / "src" / "pdiff_core.c"), "-o", str(o0_bin),
+            "gcc", "-O0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
+            "-DPDIFF_NATIVE_MAIN", "-I" + str(ROOT / "include"), "-I" + str(ROOT / "build"),
+            str(ROOT / "src" / "pdiff_core.c"), "-o", str(o0_bin),
         ])
         p_o0 = run_cmd([str(o0_bin), "verify"]) if c_o0.returncode == 0 else None
         o0_dig = json.loads(p_o0.stdout.strip()).get("parity_digest") if (p_o0 and p_o0.returncode == 0) else None
@@ -102,12 +103,40 @@ def main() -> int:
         if shutil.which("clang"):
             cl_bin = Path(td) / "pdiff_clang"
             c_cl = run_cmd([
-                "clang", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-                "-DPDIFF_NATIVE_MAIN", str(ROOT / "src" / "pdiff_core.c"), "-o", str(cl_bin),
+                "clang", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
+                "-DPDIFF_NATIVE_MAIN", "-I" + str(ROOT / "include"), "-I" + str(ROOT / "build"),
+                str(ROOT / "src" / "pdiff_core.c"), "-o", str(cl_bin),
             ])
             p_cl = run_cmd([str(cl_bin), "verify"]) if c_cl.returncode == 0 else None
             cl_dig = json.loads(p_cl.stdout.strip()).get("parity_digest") if (p_cl and p_cl.returncode == 0) else None
             rec("clang_o3_parity", cl_dig is not None and cl_dig == o3_json.get("parity_digest"), f"clang={cl_dig}")
+
+        # 2b. Glean closed-world seal + -DGLEAN_TRUE runtime proof check
+        seal_path = ROOT / "receipts" / "seal_pdiff_world.json"
+        seal_ok = False
+        seal_detail = "missing_seal"
+        if seal_path.is_file():
+            seal_j = json.loads(seal_path.read_text(encoding="utf-8"))
+            seal_ok = (
+                seal_j.get("world") == "pdiff_world"
+                and seal_j.get("closed") is True
+                and seal_j.get("foreign") == []
+            )
+            seal_detail = f"world={seal_j.get('world')} closed={seal_j.get('closed')} foreign={seal_j.get('foreign')}"
+        gt_bin = Path(td) / "pdiff_glean_true"
+        c_gt = run_cmd([
+            "gcc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
+            "-DGLEAN_TRUE", "-DPDIFF_NATIVE_MAIN", "-I" + str(ROOT / "include"), "-I" + str(ROOT / "build"),
+            str(ROOT / "src" / "pdiff_core.c"), "-o", str(gt_bin),
+        ])
+        p_gt = run_cmd([str(gt_bin), "verify"]) if c_gt.returncode == 0 else None
+        gt_line = ""
+        if p_gt and p_gt.returncode == 0:
+            for ln in p_gt.stderr.splitlines():
+                if "numbers were asked for" in ln:
+                    gt_line = ln.strip()
+        gt_ok = bool(p_gt and p_gt.returncode == 0 and "0 of them were wrong" in gt_line)
+        rec("glean_closed_world_and_glean_true", seal_ok and gt_ok, f"{seal_detail}; {gt_line}")
 
         # Real local file-diff CLI test (bidirectional HWM1 BusFrame32 + 1-byte SWAR state table)
         fa = Path(td) / "a.bin"

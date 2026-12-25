@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../build/pdiff_world.inc"
+
 #ifdef __CUDACC__
 #define PDIFF_HD __host__ __device__ __forceinline__
 #define PDIFF_HD_COMPACT __host__ __device__ __forceinline__
@@ -529,6 +531,41 @@ PDIFF_HD_COMPACT uint64_t pdiff_gf2_lin64(uint64_t key, uint64_t delta) {
            pdiff_rotl64(delta, r3);
 }
 
+PDIFF_HD uint64_t pdiff_glean_n2_apply(uint64_t val, uint64_t xor_delta) {
+    pdiff_world w;
+    w.slot_val[0] = val;
+    pdiff_n2_overlay_step(&w, (int64_t)xor_delta);
+    return w.slot_val[0];
+}
+
+PDIFF_HD uint64_t pdiff_glean_n2_rewind(uint64_t val, uint64_t xor_delta) {
+    pdiff_world w;
+    w.slot_val[0] = val;
+    pdiff_n2_overlay_step_back(&w, (int64_t)xor_delta);
+    return w.slot_val[0];
+}
+
+PDIFF_HD uint64_t pdiff_glean_sheaf_merge_slot(uint64_t val, uint64_t src_delta, uint32_t has_conflict) {
+    pdiff_world w;
+    w.slot_val[0] = val;
+    pdiff_sheaf_h0_merge_step(&w, (int64_t)src_delta, (int64_t)has_conflict);
+    return w.slot_val[0];
+}
+
+PDIFF_HD uint8_t pdiff_glean_n5_frame_fwd(uint8_t tile, uint8_t neigh, uint32_t frame_idx, uint32_t blk_id) {
+    pdiff_world w;
+    w.tile_b[0] = (uint32_t)tile;
+    pdiff_n5_gpu_frame_step(&w, (int64_t)neigh, (int64_t)frame_idx, (int64_t)blk_id);
+    return (uint8_t)(w.tile_b[0] & 0xFFu);
+}
+
+PDIFF_HD uint8_t pdiff_glean_n5_frame_back(uint8_t tile, uint8_t neigh, uint32_t frame_idx, uint32_t blk_id) {
+    pdiff_world w;
+    w.tile_b[0] = (uint32_t)tile;
+    pdiff_n5_gpu_frame_step_back(&w, (int64_t)neigh, (int64_t)frame_idx, (int64_t)blk_id);
+    return (uint8_t)(w.tile_b[0] & 0xFFu);
+}
+
 PDIFF_HD_COMPACT void pdiff_seal20_xor_update(PdiffSeal20 *s, uint64_t coord, uint64_t xor_delta) {
     uint64_t k0 = pdiff_splitmix64(coord ^ 0x115EA12000000001ULL);
     uint64_t k1 = pdiff_splitmix64(coord ^ 0x115EA12000000002ULL);
@@ -536,15 +573,31 @@ PDIFF_HD_COMPACT void pdiff_seal20_xor_update(PdiffSeal20 *s, uint64_t coord, ui
     uint64_t d0 = pdiff_gf2_lin64(k0, xor_delta);
     uint64_t d1 = pdiff_gf2_lin64(k1, xor_delta);
     uint64_t d2 = pdiff_gf2_lin64(k2, xor_delta);
-    s->w[0] ^= (uint32_t)(d0 & 0xFFFFFFFFu);
-    s->w[1] ^= (uint32_t)(d0 >> 32u);
-    s->w[2] ^= (uint32_t)(d1 & 0xFFFFFFFFu);
-    s->w[3] ^= (uint32_t)(d1 >> 32u);
-    s->w[4] ^= (uint32_t)((d2 ^ (d2 >> 32u)) & 0xFFFFFFFFu);
+    pdiff_world w;
+    for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = s->w[i];
+    pdiff_l1_seal20_step(&w, (int64_t)d0, (int64_t)d1, (int64_t)d2);
+    for (uint32_t i = 0u; i < 5u; ++i) s->w[i] = w.seal_w[i];
+}
+
+PDIFF_HD_COMPACT void pdiff_seal20_xor_rewind(PdiffSeal20 *s, uint64_t coord, uint64_t xor_delta) {
+    uint64_t k0 = pdiff_splitmix64(coord ^ 0x115EA12000000001ULL);
+    uint64_t k1 = pdiff_splitmix64(coord ^ 0x115EA12000000002ULL);
+    uint64_t k2 = pdiff_splitmix64(coord ^ 0x115EA12000000003ULL);
+    uint64_t d0 = pdiff_gf2_lin64(k0, xor_delta);
+    uint64_t d1 = pdiff_gf2_lin64(k1, xor_delta);
+    uint64_t d2 = pdiff_gf2_lin64(k2, xor_delta);
+    pdiff_world w;
+    for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = s->w[i];
+    pdiff_l1_seal20_step_back(&w, (int64_t)d0, (int64_t)d1, (int64_t)d2);
+    for (uint32_t i = 0u; i < 5u; ++i) s->w[i] = w.seal_w[i];
 }
 
 PDIFF_HD void pdiff_seal20_xor_merge(PdiffSeal20 *dst, const PdiffSeal20 *src) {
-    for (uint32_t i = 0u; i < 5u; ++i) dst->w[i] ^= src->w[i];
+    pdiff_world w;
+    for (uint32_t i = 0u; i < 5u; ++i) w.seal_w[i] = dst->w[i];
+    pdiff_l1_seal20_merge(&w, (int64_t)src->w[0], (int64_t)src->w[1],
+                          (int64_t)src->w[2], (int64_t)src->w[3], (int64_t)src->w[4]);
+    for (uint32_t i = 0u; i < 5u; ++i) dst->w[i] = w.seal_w[i];
 }
 
 PDIFF_HD bool pdiff_seal20_eq(const PdiffSeal20 *a, const PdiffSeal20 *b) {

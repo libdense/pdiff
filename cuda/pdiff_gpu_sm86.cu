@@ -197,22 +197,22 @@ __global__ void __launch_bounds__(256, 2) k_pdiff_n5_roundtrip_fused(void) {
     s_tile[tid] = orig;
     __syncthreads();
 
-    /* 60 reversible XOR frames forward across all 64 blocks (16,384 B total) */
+    /* 60 reversible XOR frames forward via closed glean 0.8.1 law across all 64 blocks (16,384 B total) */
     #pragma unroll 1
     for (uint32_t f = 0u; f < PDIFF_GPU_N5_FRAMES; ++f) {
         uint8_t neigh = s_tile[(tid + 1u) & 255u];
         __syncthreads();
-        uint8_t d = (uint8_t)((neigh ^ (uint8_t)(f + 1u) ^ (uint8_t)blockIdx.x) | 1u);
-        s_wal[f * 256u + tid] = d;
-        s_tile[tid] ^= d;
-        if (blockIdx.x == 0u) g_dev_n5_wal[f * 256u + tid] = d;
+        s_wal[f * 256u + tid] = neigh;
+        s_tile[tid] = pdiff_glean_n5_frame_fwd(s_tile[tid], neigh, f, blockIdx.x);
+        if (blockIdx.x == 0u) g_dev_n5_wal[f * 256u + tid] = neigh;
         __syncthreads();
     }
 
-    /* 60 reversible XOR frames backward in LIFO order */
+    /* 60 reversible XOR frames backward via mechanically synthesized glean `_back` in LIFO order */
     #pragma unroll 1
     for (int f = (int)PDIFF_GPU_N5_FRAMES - 1; f >= 0; --f) {
-        s_tile[tid] ^= s_wal[(uint32_t)f * 256u + tid];
+        uint8_t neigh = s_wal[(uint32_t)f * 256u + tid];
+        s_tile[tid] = pdiff_glean_n5_frame_back(s_tile[tid], neigh, (uint32_t)f, blockIdx.x);
         __syncthreads();
     }
 
